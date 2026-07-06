@@ -47,12 +47,14 @@ class PromptManager:
         project_root = session.project_root or session.cwd
         memory_prompt = MemorySystem(project_root).load_memory_prompt()
         system_context = collect_system_context(project_root, session.cwd)
+        environment_context = collect_environment_context()
         user_context = collect_user_context(project_root)
         system_prompt = build_system_prompt(
             cwd=session.cwd,
             model=session.model,
             memory_prompt=memory_prompt,
-            system_context=system_context,
+            environment_context=environment_context,
+            language=collect_language_preference(),
         )
         return cls(PromptContext(
             system_prompt=system_prompt,
@@ -61,17 +63,23 @@ class PromptManager:
         ))
 
     def prepend_user_context(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Return API messages with cached user context prepended.
+        """Return API messages with cached request context prepended.
 
-        The reminder is not persisted in conversation history; it is only added
+        These reminders are not persisted in conversation history; they are only added
         to the request sent to the model.
         """
-        if not self.user_context:
-            return list(messages)
-        return [
-            {"role": "user", "content": format_user_context_reminder(self.user_context)},
-            *messages,
-        ]
+        prefixed_messages: list[dict[str, Any]] = []
+        if self.user_context:
+            prefixed_messages.append({
+                "role": "user",
+                "content": format_user_context_reminder(self.user_context),
+            })
+        if self.system_context:
+            prefixed_messages.append({
+                "role": "user",
+                "content": format_system_context_reminder(self.system_context),
+            })
+        return [*prefixed_messages, *messages]
 
     def loaded_context_keys(self) -> dict[str, list[str]]:
         return {
@@ -81,11 +89,8 @@ class PromptManager:
 
 
 def collect_system_context(project_root: str, cwd: str) -> dict[str, str]:
-    """Collect a session-start system snapshot."""
-    context: dict[str, str] = {
-        "platform": platform.platform(),
-        "shell": os.environ.get("SHELL") or os.environ.get("COMSPEC", ""),
-    }
+    """Collect a session-start git snapshot for request-prefix context."""
+    context: dict[str, str] = {}
 
     branch = _run_git(["branch", "--show-current"], cwd=project_root or cwd)
     if branch:
@@ -102,6 +107,20 @@ def collect_system_context(project_root: str, cwd: str) -> dict[str, str]:
         context["recent_commits"] = recent
 
     return {k: v for k, v in context.items() if v}
+
+
+def collect_environment_context() -> dict[str, str]:
+    """Collect session-start environment details for the system prompt."""
+    return {
+        "platform": platform.platform(),
+        "shell": os.environ.get("SHELL") or os.environ.get("COMSPEC", ""),
+    }
+
+
+def collect_language_preference() -> str | None:
+    """Return the configured response language, if set for this session."""
+    language = os.environ.get("MINI_CLAUDE_CODE_LANGUAGE", "").strip()
+    return language or None
 
 
 def collect_user_context(project_root: str) -> dict[str, str]:
@@ -134,6 +153,22 @@ def format_user_context_reminder(user_context: dict[str, str]) -> str:
         f"{joined}\n\n"
         "IMPORTANT: this context may or may not be relevant to the current task. "
         "Do not mention it unless it matters.\n"
+        "</system-reminder>"
+    )
+
+
+def format_system_context_reminder(system_context: dict[str, str]) -> str:
+    sections = []
+    for key, value in system_context.items():
+        if value:
+            sections.append(f"# {key}\n{value}")
+    joined = "\n\n".join(sections)
+    return (
+        "<system-reminder>\n"
+        "The following system context was captured at the start of the conversation. "
+        "It is a snapshot in time and will not update during the conversation.\n"
+        f"{joined}\n\n"
+        "If current git or repository state matters, inspect it again before relying on this snapshot.\n"
         "</system-reminder>"
     )
 

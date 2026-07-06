@@ -9,6 +9,8 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
+SYSTEM_PROMPT_DYNAMIC_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+
 
 def _format_context_value(key: str, value: str) -> list[str]:
     if "\n" not in value:
@@ -20,7 +22,8 @@ def build_system_prompt(
     cwd: str,
     model: str,
     memory_prompt: Optional[str] = None,
-    system_context: Optional[dict[str, str]] = None,
+    environment_context: Optional[dict[str, str]] = None,
+    language: Optional[str] = None,
 ) -> str:
     """Build the Claude Code-style system prompt from cached inputs."""
     sections: list[str] = [
@@ -60,18 +63,18 @@ def build_system_prompt(
         "- Reference code as `file_path:line_number` when useful.",
         "- Do not use emojis unless the user asks.",
         "",
-        "# Environment",
-        f"- Working directory: {cwd}",
-        f"- Model: {model}",
-        f"- Python platform: {sys.platform}",
+        "# Task Management",
+        "- Use TodoWrite to track complex multi-step tasks.",
+        "- Mark one task in_progress before starting it and mark completed tasks promptly.",
+        "",
+        SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+        "",
+        "# Session-specific guidance",
+        "- This request is part of one interactive terminal session. Reuse the cached session context, but do not assume git status or project files have updated unless you inspect them.",
+        "- If the user needs to run an interactive shell command themselves, suggest the command clearly instead of trying to force it through a non-interactive tool.",
+        "- Use plans for multi-step work when they help coordinate progress, and keep simple tasks lightweight.",
+        "",
     ]
-
-    if system_context:
-        for key, value in system_context.items():
-            if value:
-                sections.extend(_format_context_value(key, value))
-
-    sections.append("")
 
     if memory_prompt:
         sections.extend([
@@ -80,11 +83,23 @@ def build_system_prompt(
             "",
         ])
 
-    sections.extend([
-        "# Task Management",
-        "- Use TodoWrite to track complex multi-step tasks.",
-        "- Mark one task in_progress before starting it and mark completed tasks promptly.",
-        "",
-    ])
+    env_context = {
+        "Working directory": cwd,
+        "Model": model,
+        "Python platform": sys.platform,
+        **(environment_context or {}),
+    }
+    sections.append("# Environment")
+    for key, value in env_context.items():
+        if value:
+            sections.extend(_format_context_value(key, value))
+    sections.append("")
+
+    if language:
+        sections.extend([
+            "# Language",
+            f"- Respond in {language} unless the user asks for another language.",
+            "",
+        ])
 
     return "\n".join(sections)

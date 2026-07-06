@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from core.agent import AgentLoop
 from core.prompt_manager import PromptContext, PromptManager
@@ -20,13 +21,61 @@ class PromptManagerTests(unittest.TestCase):
         )
 
     def test_from_session_builds_system_prompt_with_environment(self):
+        with mock.patch.dict("os.environ", {"MINI_CLAUDE_CODE_LANGUAGE": ""}):
+            with tempfile.TemporaryDirectory() as root:
+                manager = PromptManager.from_session(self.make_session(root))
+
+        self.assertIn("Mini Claude Code", manager.system_prompt)
+        self.assertIn("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__", manager.system_prompt)
+        self.assertIn("# Session-specific guidance", manager.system_prompt)
+        self.assertIn("# Environment", manager.system_prompt)
+        self.assertIn("Working directory", manager.system_prompt)
+        self.assertIn("test-model", manager.system_prompt)
+        self.assertIn("platform", manager.system_prompt)
+        self.assertNotIn("# Language", manager.system_prompt)
+
+    def test_language_preference_is_included_when_configured(self):
+        with mock.patch.dict("os.environ", {"MINI_CLAUDE_CODE_LANGUAGE": "Chinese"}):
+            with tempfile.TemporaryDirectory() as root:
+                manager = PromptManager.from_session(self.make_session(root))
+
+        self.assertIn("# Language", manager.system_prompt)
+        self.assertIn("Respond in Chinese", manager.system_prompt)
+
+    def test_system_context_is_not_included_in_system_prompt(self):
+        with tempfile.TemporaryDirectory() as root:
+            manager = PromptManager(PromptContext(
+                system_prompt="STATIC SYSTEM PROMPT",
+                user_context={},
+                system_context={"git_status": "(clean)", "recent_commits": "abc123 init"},
+            ))
+
+        self.assertNotIn("git_status", manager.system_prompt)
+        self.assertNotIn("recent_commits", manager.system_prompt)
+
+    def test_prepend_request_context_includes_user_and_system_context(self):
+        manager = PromptManager(PromptContext(
+            system_prompt="STATIC SYSTEM PROMPT",
+            user_context={"currentDate": "Today's date is 2026-07-06."},
+            system_context={"git_status": "(clean)", "recent_commits": "abc123 init"},
+        ))
+        messages = [{"role": "user", "content": "hello"}]
+        built = manager.prepend_user_context(messages)
+
+        self.assertEqual(len(built), 3)
+        self.assertEqual(built[0]["role"], "user")
+        self.assertIn("Today's date", built[0]["content"])
+        self.assertEqual(built[1]["role"], "user")
+        self.assertIn("snapshot in time", built[1]["content"])
+        self.assertIn("git_status", built[1]["content"])
+        self.assertEqual(built[2], {"role": "user", "content": "hello"})
+        self.assertEqual(messages, [{"role": "user", "content": "hello"}])
+
+    def test_from_session_builds_cached_system_context_snapshot(self):
         with tempfile.TemporaryDirectory() as root:
             manager = PromptManager.from_session(self.make_session(root))
 
-        self.assertIn("Mini Claude Code", manager.system_prompt)
-        self.assertIn("Working directory", manager.system_prompt)
-        self.assertIn("test-model", manager.system_prompt)
-        self.assertIn("platform", manager.system_context)
+        self.assertNotIn("platform", manager.system_context)
 
     def test_prepend_user_context_includes_claude_md_and_date(self):
         with tempfile.TemporaryDirectory() as root:
@@ -107,7 +156,9 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call["system_prompt"], "STATIC SYSTEM PROMPT")
         self.assertEqual(call["messages"][0]["role"], "user")
         self.assertIn("<system-reminder>", call["messages"][0]["content"])
-        self.assertEqual(call["messages"][1], {"role": "user", "content": "hello"})
+        self.assertEqual(call["messages"][1]["role"], "user")
+        self.assertIn("snapshot in time", call["messages"][1]["content"])
+        self.assertEqual(call["messages"][2], {"role": "user", "content": "hello"})
 
     async def test_agent_compacts_with_llm_before_model_call_when_over_threshold(self):
         fake_llm = FakeLLM(summary="Summary for continuing work")
@@ -182,7 +233,7 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             manager = PromptManager(PromptContext(
                 system_prompt="STATIC SYSTEM PROMPT",
                 user_context={"currentDate": "Today's date is 2026-07-05."},
-                system_context={},
+                system_context={"git_status": "(clean)"},
             ))
             agent = AgentLoop(fake_llm, history_store=history, prompt_manager=manager)
             agent.session.session_id = "history-test"
@@ -197,8 +248,9 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 e for e in entries
                 if e.type == "user" and e.message.get("is_request_context")
             ]
-            self.assertEqual(len(context_entries), 1)
+            self.assertEqual(len(context_entries), 2)
             self.assertIn("<system-reminder>", context_entries[0].message["content"])
+            self.assertIn("snapshot in time", context_entries[1].message["content"])
 
             resumed = history.get_messages_for_model("history-test")
             self.assertEqual(resumed[0], {"role": "user", "content": "hello"})

@@ -10,3 +10,9 @@ harness
 worktree
 以及日志，追踪系统
 等等，还要深挖claude的peripheral
+
+
+需要改进的
+1. file_to_restore记录了当进行llm压缩时，之前读过哪些文件，需要在log中增加attachment类型，才能发挥保存这些内容的作用
+2. token估算，可以学习一下，而且这个估算的准确度是可以量化的
+3. 可以学一下cache token oupput/ input 等等，都是什么，怎么算的

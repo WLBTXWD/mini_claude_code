@@ -1,0 +1,58 @@
+原始路线：
+1. messagesForQuery = getMessagesAfterCompactBoundary(messages)
+2. applyToolResultBudget() 对超长工具结果进行持久化保存
+3. snipCompactIfNeeded() 直接裁剪不重要的部分，怎么裁剪的，黑盒，代码里看不到
+4. microcompact() 没开放这个功能，但是time-based 这个思路可以用用，注意只删除可重复获取结果的工具输出，子agent输出、Task状态这类不可重复获取结果的内容不删除
+5. contextCollapse.applyCollapsesIfNeeded() 黑盒，动态压缩，本地保留完整记录，发送给llm前，动态压缩，写时不动，读时投影
+6. autocompact() 生成summary 这个重要
+
+之后进行llm调用
+之后还有错误后处理阶段
+7. reactive compact  这个重要
+
+
+注意context_engineering 和 cache的关系，尽量减少对cache的影响
+## Claude Code 的上下文管理不仅要省 token，还要尽量不破坏可复用前缀。
+
+1. 获取上一次压缩边界后messages
+2. applyToolResultBudget
+如果单个工具的结果超过阈值，就持久化到磁盘
+阈值是通过比对工具自身的maxResultSizeChars 和 系统默认的DEFAULT_MAX_RESULT_SIZE_CHARS，取最小
+模型只收到：<persisted-output> 包裹的路径 + 2KB 预览
+注意read工具特殊，read工具的结果不进行持久化，因为后续有file attachment作为另外的持久化标记方式
+Read 的输出不应通过“把结果存成文件再让模型 Read”来管理，那是循环；Read 应该靠自己的 maxTokens 边界控制。
+
+持久化后，大模型可见内容：
+<persisted-output>
+Output too large (...). Full output saved to: <path>
+
+Preview (first 2 KB):
+<前 2KB，优先在换行边界截断>
+...
+</persisted-output>
+
+
+4. microcompact（功能根本没有开放）
+time-based Microcompact
+触发条件：
+配置启用。（默认关闭，可能这个功能不是很适用）
+querySource 是主线程。
+能找到上一次 assistant 时间戳。
+当前时间距离上次 assistant 超过阈值。
+这个机制背后的假设是：超过 60 分钟后服务端 prompt cache 基本过期，旧前缀要重写；既然要重写，不如先缩小旧工具结果。
+如果距离上一次主线程 assistant 消息已经很久，服务端 prompt cache 大概率已经冷掉，此时继续保护旧缓存意义不大。Claude Code 会触发 time-based microcompact，把旧工具结果内容替换为：
+[Old tool result content cleared]
+
+cached microcompact
+好像是anthropic独有的
+
+5. 黑盒
+
+6. autocompact() 全量摘要
+
+最重要的是，压缩后的上下文的恢复，包括：已读文件恢复、缓存清理、消息重组等
+
+
+
+
+
