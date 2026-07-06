@@ -1,6 +1,7 @@
 import unittest
 
 from core.compact import ContextCompactor, OLD_TOOL_RESULT_CLEARED
+from core.compact_config import DEFAULT_COMPACT_CONFIG, CompactConfig
 
 
 class ContextCompactorTests(unittest.IsolatedAsyncioTestCase):
@@ -27,6 +28,46 @@ class ContextCompactorTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         self.assertGreater(compactor.estimate_tokens(messages), 200)
+
+    def test_estimate_request_tokens_includes_system_prompt_and_tools(self):
+        compactor = ContextCompactor()
+        messages = [{"role": "user", "content": "hello"}]
+        base = compactor.estimate_tokens(messages)
+        with_system = compactor.estimate_request_tokens(
+            messages,
+            system_prompt="system prompt " * 30,
+        )
+        with_tools = compactor.estimate_request_tokens(
+            messages,
+            tools=[{
+                "type": "function",
+                "function": {
+                    "name": "Read",
+                    "description": "read files " * 30,
+                    "parameters": {"type": "object"},
+                },
+            }],
+        )
+
+        self.assertGreater(with_system, base)
+        self.assertGreater(with_tools, base)
+
+    def test_compact_config_defaults_drive_compactor(self):
+        config = CompactConfig(
+            auto_compact_threshold=1234,
+            auto_compact_buffer=34,
+            preserve_last_n=3,
+            keep_recent_tool_results=4,
+            max_restore_files=2,
+        )
+        compactor = ContextCompactor(config=config)
+
+        self.assertEqual(compactor.auto_compact_threshold, 1234)
+        self.assertEqual(compactor.auto_compact_buffer, 34)
+        self.assertEqual(compactor.preserve_last_n, 3)
+        self.assertEqual(compactor.keep_recent_tool_results, 4)
+        self.assertEqual(compactor.max_restore_files, 2)
+        self.assertEqual(DEFAULT_COMPACT_CONFIG.auto_compact_buffer, 13000)
 
     def test_microcompact_clears_old_large_tool_results_and_keeps_recent(self):
         compactor = ContextCompactor(

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from core.agent import AgentLoop
 from core.prompt_manager import PromptContext, PromptManager
+from history.store import HistoryStore
 
 
 class PromptManagerTests(unittest.TestCase):
@@ -139,6 +140,24 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Recent file context", model_messages[1]["content"])
         self.assertEqual(model_messages[-1], {"role": "user", "content": "continue"})
 
+    async def test_agent_compaction_uses_prepended_context_for_token_check(self):
+        fake_llm = FakeLLM(summary="Summary because context counted")
+        manager = PromptManager(PromptContext(
+            system_prompt="sys",
+            user_context={"currentDate": "Today's date is 2026-07-05." + ("x" * 500)},
+            system_context={},
+        ))
+        agent = AgentLoop(fake_llm, prompt_manager=manager)
+        agent.compactor.auto_compact_threshold = 100
+        agent.compactor.auto_compact_buffer = 0
+        agent.compactor.preserve_last_n = 1
+        initial_messages = [{"role": "user", "content": "small old"}]
+
+        events = [event async for event in agent.run("small current", initial_messages)]
+
+        self.assertTrue(any(event.get("type") == "compact" for event in events if isinstance(event, dict)))
+        self.assertEqual(len(fake_llm.compact_calls), 1)
+
     async def test_agent_does_not_full_compact_when_under_threshold(self):
         fake_llm = FakeLLM()
         manager = PromptManager(PromptContext(
@@ -155,6 +174,38 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(getattr(event, "reason", None) == "completed" for event in events))
         self.assertEqual(fake_llm.compact_calls, [])
         self.assertEqual(fake_llm.calls[0]["messages"], [{"role": "user", "content": "small"}])
+
+    async def test_agent_records_request_prompt_snapshot_without_breaking_resume(self):
+        with tempfile.TemporaryDirectory() as root:
+            history = HistoryStore(project_root=root)
+            fake_llm = FakeLLM()
+            manager = PromptManager(PromptContext(
+                system_prompt="STATIC SYSTEM PROMPT",
+                user_context={"currentDate": "Today's date is 2026-07-05."},
+                system_context={},
+            ))
+            agent = AgentLoop(fake_llm, history_store=history, prompt_manager=manager)
+            agent.session.session_id = "history-test"
+
+            events = [event async for event in agent.run("hello")]
+            history.flush("history-test")
+
+            self.assertTrue(any(getattr(event, "reason", None) == "completed" for event in events))
+            entries = history.load_session("history-test")
+            self.assertTrue(any(e.type == "system_prompt" for e in entries))
+            context_entries = [
+                e for e in entries
+                if e.type == "user" and e.message.get("is_request_context")
+            ]
+            self.assertEqual(len(context_entries), 1)
+            self.assertIn("<system-reminder>", context_entries[0].message["content"])
+
+            resumed = history.get_messages_for_model("history-test")
+            self.assertEqual(resumed[0], {"role": "user", "content": "hello"})
+            self.assertFalse(any(
+                msg.get("role") == "system" or msg.get("content", "").startswith("<system-reminder>")
+                for msg in resumed
+            ))
 
 
 if __name__ == "__main__":

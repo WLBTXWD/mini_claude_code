@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import json
 from typing import Any, Awaitable, Callable, Optional
 
+from .compact_config import DEFAULT_COMPACT_CONFIG, CompactConfig
+
 
 @dataclass
 class CompactResult:
@@ -52,27 +54,46 @@ class ContextCompactor:
 
     def __init__(
         self,
-        auto_compact_threshold: int = 80000,
-        auto_compact_buffer: int = 13000,
-        preserve_last_n: int = 6,
-        keep_recent_tool_results: int = 5,
-        tool_result_clear_threshold_chars: int = 2000,
-        max_restore_files: int = 5,
-        max_restore_file_tokens: int = 5000,
+        config: CompactConfig | None = None,
+        auto_compact_threshold: int | None = None,
+        auto_compact_buffer: int | None = None,
+        preserve_last_n: int | None = None,
+        keep_recent_tool_results: int | None = None,
+        tool_result_clear_threshold_chars: int | None = None,
+        max_restore_files: int | None = None,
+        max_restore_file_tokens: int | None = None,
     ):
-        self.auto_compact_threshold = auto_compact_threshold
-        self.auto_compact_buffer = auto_compact_buffer
-        self.preserve_last_n = preserve_last_n
-        self.keep_recent_tool_results = keep_recent_tool_results
-        self.tool_result_clear_threshold_chars = tool_result_clear_threshold_chars
-        self.max_restore_files = max_restore_files
-        self.max_restore_file_tokens = max_restore_file_tokens
+        cfg = config or DEFAULT_COMPACT_CONFIG
+        self.config = cfg
+        self.auto_compact_threshold = auto_compact_threshold or cfg.auto_compact_threshold
+        self.auto_compact_buffer = auto_compact_buffer if auto_compact_buffer is not None else cfg.auto_compact_buffer
+        self.preserve_last_n = preserve_last_n or cfg.preserve_last_n
+        self.keep_recent_tool_results = keep_recent_tool_results or cfg.keep_recent_tool_results
+        self.tool_result_clear_threshold_chars = (
+            tool_result_clear_threshold_chars or cfg.tool_result_clear_threshold_chars
+        )
+        self.max_restore_files = max_restore_files or cfg.max_restore_files
+        self.max_restore_file_tokens = max_restore_file_tokens or cfg.max_restore_file_tokens
         self.consecutive_failures = 0
-        self.max_consecutive_failures = 3
+        self.max_consecutive_failures = cfg.max_consecutive_failures
 
     def estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
         """粗略估算 token 数"""
         return sum(self._estimate_message_tokens(msg) for msg in messages)
+
+    def estimate_request_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> int:
+        """Estimate tokens for the full model request payload."""
+        total = self.estimate_tokens(messages)
+        if system_prompt:
+            total += _rough_tokens(system_prompt)
+        if tools:
+            total += _rough_tokens(json.dumps(tools, ensure_ascii=False))
+        return total
 
     def _estimate_message_tokens(self, msg: dict[str, Any]) -> int:
         total = _rough_tokens(str(msg.get("role", "")))
@@ -117,6 +138,20 @@ class ContextCompactor:
             return False  # 断路器
 
         estimated = self.estimate_tokens(messages)
+        threshold = self.auto_compact_threshold - self.auto_compact_buffer
+        return estimated > threshold
+
+    def should_auto_compact_request(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Whether the full model request should be compacted."""
+        if self.consecutive_failures >= self.max_consecutive_failures:
+            return False
+
+        estimated = self.estimate_request_tokens(messages, system_prompt, tools)
         threshold = self.auto_compact_threshold - self.auto_compact_buffer
         return estimated > threshold
 

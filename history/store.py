@@ -180,6 +180,34 @@ class HistoryStore:
         self._last_uuid = entry.uuid
         return entry
 
+    def write_system_prompt(self, system_prompt: str, session_id: str) -> HistoryEntry:
+        """记录本次模型请求使用的 system prompt 快照。"""
+        entry = HistoryEntry(
+            type="system_prompt",
+            message={"role": "system", "content": system_prompt},
+            parent_uuid=self._last_uuid,
+            session_id=session_id,
+        )
+        self._append_line(session_id, entry)
+        self._last_uuid = entry.uuid
+        return entry
+
+    def write_user_context_message(self, content: str, session_id: str) -> HistoryEntry:
+        """记录 prepend_user_context 生成的 user 上下文快照。"""
+        entry = HistoryEntry(
+            type="user",
+            message={
+                "role": "user",
+                "content": content,
+                "is_request_context": True,
+            },
+            parent_uuid=self._last_uuid,
+            session_id=session_id,
+        )
+        self._append_line(session_id, entry)
+        self._last_uuid = entry.uuid
+        return entry
+
     def write_tool_result(
         self,
         tool_use_id: str,
@@ -318,6 +346,8 @@ class HistoryStore:
             elif e.type == "user":
                 # 普通 user 消息 → 先 flush 所有 pending assistant
                 self._flush_pending(result, pending_blocks, pending_meta)
+                if e.message.get("is_request_context"):
+                    continue
                 content = e.message.get("content", "")
                 if isinstance(content, str) and content:
                     result.append({
@@ -393,7 +423,11 @@ class HistoryStore:
             if entries:
                 last_ts = entries[-1].timestamp
                 for e in reversed(entries):
-                    if e.type == "user" and isinstance(e.message.get("content"), str):
+                    if (
+                        e.type == "user"
+                        and not e.message.get("is_request_context")
+                        and isinstance(e.message.get("content"), str)
+                    ):
                         last_msg = e.message["content"][:150]
                         break
             sessions.append({

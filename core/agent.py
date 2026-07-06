@@ -119,15 +119,28 @@ class AgentLoop:
             )
 
         while True:
+            tools = get_all_tools()
+            tool_schemas = [t.to_openai_schema() for t in tools]
+
             # ================================================
             # 1. 预处理：microcompact + 自动压缩检查
             # ================================================
             if config.auto_compact_enabled:
-                before_micro_tokens = self.compactor.estimate_tokens(state.messages)
+                messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                before_micro_tokens = self.compactor.estimate_request_tokens(
+                    messages_for_model,
+                    self.prompt_manager.system_prompt,
+                    tool_schemas,
+                )
                 microcompacted, cleared_tools = self.compactor.microcompact_tool_results(state.messages)
                 if cleared_tools:
                     state.messages = microcompacted
-                    after_micro_tokens = self.compactor.estimate_tokens(state.messages)
+                    messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                    after_micro_tokens = self.compactor.estimate_request_tokens(
+                        messages_for_model,
+                        self.prompt_manager.system_prompt,
+                        tool_schemas,
+                    )
                     yield {
                         "type": "compact",
                         "message": (
@@ -138,8 +151,18 @@ class AgentLoop:
                         "cleared_tool_results": cleared_tools,
                     }
 
-                if self.compactor.should_auto_compact(state.messages):
+                messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                if self.compactor.should_auto_compact_request(
+                    messages_for_model,
+                    self.prompt_manager.system_prompt,
+                    tool_schemas,
+                ):
                     pre_count = len(state.messages)
+                    pre_tokens = self.compactor.estimate_request_tokens(
+                        messages_for_model,
+                        self.prompt_manager.system_prompt,
+                        tool_schemas,
+                    )
 
                     async def compact_llm_call(messages: list[dict[str, Any]]) -> dict[str, Any]:
                         return await self.llm.chat_completion(
@@ -157,6 +180,13 @@ class AgentLoop:
                     )
                     if compact_result:
                         state.messages, result = compact_result
+                        post_messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                        result.pre_compact_token_count = pre_tokens
+                        result.post_compact_token_count = self.compactor.estimate_request_tokens(
+                            post_messages_for_model,
+                            self.prompt_manager.system_prompt,
+                            tool_schemas,
+                        )
                         yield {
                             "type": "compact",
                             "message": (
@@ -185,8 +215,20 @@ class AgentLoop:
             # ================================================
             # 2. 调用模型 (流式)
             # ================================================
-            tools = get_all_tools()
-            tool_schemas = [t.to_openai_schema() for t in tools]
+            messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+            if self.history:
+                self.history.write_system_prompt(
+                    self.prompt_manager.system_prompt,
+                    session_id=config.session_id,
+                )
+                for context_message in self._get_prepended_context_messages(
+                    messages_for_model,
+                    state.messages,
+                ):
+                    self.history.write_user_context_message(
+                        str(context_message.get("content", "")),
+                        session_id=config.session_id,
+                    )
 
             stream_content = ""
             stream_thinking = ""
@@ -194,7 +236,7 @@ class AgentLoop:
             final_event = None
 
             async for event in self.llm.chat_completion_stream(
-                messages=self.prompt_manager.prepend_user_context(state.messages),
+                messages=messages_for_model,
                 system_prompt=self.prompt_manager.system_prompt,
                 tools=tool_schemas,
                 max_tokens=config.max_output_tokens,
@@ -351,4 +393,18 @@ class AgentLoop:
                     total_output=assistant_content,
                 )
                 return
+
+    def _get_prepended_context_messages(
+        self,
+        messages_for_model: list[dict[str, Any]],
+        state_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Return user-context messages prepended before the real conversation."""
+        extra_count = len(messages_for_model) - len(state_messages)
+        if extra_count <= 0:
+            return []
+        return [
+            msg for msg in messages_for_model[:extra_count]
+            if msg.get("role") == "user" and isinstance(msg.get("content"), str)
+        ]
 
