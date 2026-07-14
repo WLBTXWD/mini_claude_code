@@ -2,6 +2,7 @@
 compact代码需要重写
 研究claude的子agent如何调用的
 研究claude的todo任务列表
+plan mode
 
 接下来就是外围的内容
 harness

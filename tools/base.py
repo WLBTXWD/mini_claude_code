@@ -26,6 +26,7 @@ class ToolUseContext:
     read_file_state: dict[str, Any] = field(default_factory=dict)
     abort_signal: bool = False
     set_abort: Optional[Callable] = None
+    llm_client: Any = None  # LLM client for tools that need to make API calls (e.g., Task)
 
     def abort(self):
         self.abort_signal = True

@@ -77,6 +77,9 @@ class AgentLoop:
         self,
         user_message: str,
         initial_messages: list[dict[str, Any]] | None = None,
+        system_prompt_override: str | None = None,
+        tool_filter: list[str] | None = None,
+        max_turns_override: int | None = None,
     ) -> AsyncGenerator[Any, None]:
         """
         运行 Agent 循环
@@ -85,6 +88,9 @@ class AgentLoop:
         因此最终结果通过 yield AgentResult(...) 返回，然后 bare return 退出。
 
         initial_messages: 从历史 session 加载的消息列表 (用于 --resume)
+        system_prompt_override: 子 agent 的 system prompt (None=使用主 agent 的)
+        tool_filter: 子 agent 的工具白名单 (None=全部工具)
+        max_turns_override: 子 agent 的最大轮数 (None=使用 session 默认值)
 
         用法:
             async for event in agent.run("帮我写一个函数"):
@@ -94,11 +100,15 @@ class AgentLoop:
                 elif isinstance(event, dict):
                     ...
         """
+        max_turns = max_turns_override if max_turns_override is not None else self.session.max_turns
+        is_subagent = system_prompt_override is not None
+        system_prompt = system_prompt_override or self.prompt_manager.system_prompt
+
         config = QueryConfig(
             session_id=self.session.session_id,
             model=self.session.model,
-            max_turns=self.session.max_turns,
-            auto_compact_enabled=self.session.auto_compact_enabled,
+            max_turns=max_turns,
+            auto_compact_enabled=self.session.auto_compact_enabled and not is_subagent,
         )
 
         # 初始状态
@@ -119,26 +129,32 @@ class AgentLoop:
             )
 
         while True:
-            tools = get_all_tools()
+            tools = get_all_tools(tool_filter)
             tool_schemas = [t.to_openai_schema() for t in tools]
+
+            # Helper: build model-ready messages (skip user-context prepend for sub-agents)
+            def _messages_for_model() -> list[dict[str, Any]]:
+                if is_subagent:
+                    return state.messages
+                return self.prompt_manager.prepend_user_context(state.messages)
 
             # ================================================
             # 1. 预处理：microcompact + 自动压缩检查
             # ================================================
             if config.auto_compact_enabled:
-                messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                messages_for_model = _messages_for_model()
                 before_micro_tokens = self.compactor.estimate_request_tokens(
                     messages_for_model,
-                    self.prompt_manager.system_prompt,
+                    system_prompt,
                     tool_schemas,
                 )
                 microcompacted, cleared_tools = self.compactor.microcompact_tool_results(state.messages)
                 if cleared_tools:
                     state.messages = microcompacted
-                    messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                    messages_for_model = _messages_for_model()
                     after_micro_tokens = self.compactor.estimate_request_tokens(
                         messages_for_model,
-                        self.prompt_manager.system_prompt,
+                        system_prompt,
                         tool_schemas,
                     )
                     yield {
@@ -151,16 +167,16 @@ class AgentLoop:
                         "cleared_tool_results": cleared_tools,
                     }
 
-                messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                messages_for_model = _messages_for_model()
                 if self.compactor.should_auto_compact_request(
                     messages_for_model,
-                    self.prompt_manager.system_prompt,
+                    system_prompt,
                     tool_schemas,
                 ):
                     pre_count = len(state.messages)
                     pre_tokens = self.compactor.estimate_request_tokens(
                         messages_for_model,
-                        self.prompt_manager.system_prompt,
+                        system_prompt,
                         tool_schemas,
                     )
 
@@ -180,11 +196,11 @@ class AgentLoop:
                     )
                     if compact_result:
                         state.messages, result = compact_result
-                        post_messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
+                        post_messages_for_model = _messages_for_model()
                         result.pre_compact_token_count = pre_tokens
                         result.post_compact_token_count = self.compactor.estimate_request_tokens(
                             post_messages_for_model,
-                            self.prompt_manager.system_prompt,
+                            system_prompt,
                             tool_schemas,
                         )
                         yield {
@@ -215,10 +231,10 @@ class AgentLoop:
             # ================================================
             # 2. 调用模型 (流式)
             # ================================================
-            messages_for_model = self.prompt_manager.prepend_user_context(state.messages)
-            if self.history:
+            messages_for_model = _messages_for_model()
+            if self.history and not is_subagent:
                 self.history.write_system_prompt(
-                    self.prompt_manager.system_prompt,
+                    system_prompt,
                     session_id=config.session_id,
                 )
                 for context_message in self._get_prepended_context_messages(
@@ -237,7 +253,7 @@ class AgentLoop:
 
             async for event in self.llm.chat_completion_stream(
                 messages=messages_for_model,
-                system_prompt=self.prompt_manager.system_prompt,
+                system_prompt=system_prompt,
                 tools=tool_schemas,
                 max_tokens=config.max_output_tokens,
             ):
@@ -332,6 +348,7 @@ class AgentLoop:
                     session_id=config.session_id,
                     cwd=self.session.cwd,
                     read_file_state=self.read_file_state,
+                    llm_client=self.llm,
                 )
 
                 async for update in self.orchestrator.run_tools(
@@ -360,7 +377,7 @@ class AgentLoop:
                 yield {"type": "turn_complete", "turn": state.turn_count}
 
                 # 检查 max_turns
-                if state.turn_count >= config.max_turns:
+                if state.turn_count >= max_turns:
                     if self.history:
                         self.history.flush(config.session_id)
                     yield AgentResult(

@@ -31,6 +31,8 @@ Preview (first 2 KB):
 ...
 </persisted-output>
 
+3. Snip
+
 
 4. microcompact（功能根本没有开放）
 time-based Microcompact
