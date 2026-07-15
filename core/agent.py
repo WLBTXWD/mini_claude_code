@@ -129,6 +129,17 @@ class AgentLoop:
             )
 
         while True:
+            # Inject completed background task notifications (main agent only)
+            if not is_subagent:
+                from agents.runner import drain_task_notifications
+                for notification in drain_task_notifications():
+                    state.messages.append(notification)
+                    if self.history:
+                        self.history.write_user_message(
+                            content=f"[Task Notification] {notification.get('content', '')[:200]}",
+                            session_id=config.session_id,
+                        )
+
             tools = get_all_tools(tool_filter)
             tool_schemas = [t.to_openai_schema() for t in tools]
 

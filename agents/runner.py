@@ -21,6 +21,9 @@ from .types import AgentDefinition, AgentTask
 # Track agent tasks (persistent across turns)
 _agent_tasks: dict[str, AgentTask] = {}
 
+# Pending task notifications (background agents that finished)
+_pending_notifications: list[dict[str, Any]] = []
+
 # 子 agent 禁用的工具 (对应 ALL_AGENT_DISALLOWED_TOOLS)
 _SUBAGENT_DISALLOWED_TOOLS = {
     "Task",         # 防止无限嵌套
@@ -144,6 +147,9 @@ class SubAgentRunner:
             except Exception as e:
                 task.status = "failed"
                 task.error = str(e)
+            # Enqueue notification for main agent loop to inject
+            notification = self.build_task_notification(task)
+            _pending_notifications.append(notification)
 
         asyncio.create_task(_run())
         return task
@@ -179,3 +185,16 @@ class SubAgentRunner:
             "content": content,
             "metadata": {"is_task_notification": True, "agent_id": task.agent_id},
         }
+
+
+def drain_task_notifications() -> list[dict[str, Any]]:
+    """Drain and return all pending background task notifications.
+
+    Called by AgentLoop at the start of each turn to inject completed
+    background agent results into the conversation. Corresponds to
+    drainPendingMessages() in the Claude Code task lifecycle.
+    """
+    global _pending_notifications
+    notifications = _pending_notifications[:]
+    _pending_notifications.clear()
+    return notifications
