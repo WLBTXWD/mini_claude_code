@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mini Claude Code Trace Viewer</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: Canvas;
+      --foreground: CanvasText;
+      --surface: color-mix(in srgb, Canvas 94%, CanvasText);
+      --surface-strong: color-mix(in srgb, Canvas 88%, CanvasText);
+      --border: color-mix(in srgb, CanvasText 22%, Canvas);
+      --muted: color-mix(in srgb, CanvasText 65%, Canvas);
+      --accent: AccentColor;
+      --accent-text: AccentColorText;
+      --model: LinkText;
+      --tool: ActiveText;
+      --compact: VisitedText;
+      --history: color-mix(in srgb, LinkText 45%, CanvasText);
+      --unknown: GrayText;
+      --error: MarkText;
+      --error-surface: Mark;
+      --row-height: 34px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 14px;
+    }
+
+    button, select { font: inherit; }
+
+    button:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .app {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    h1, h2 { font-weight: 500; }
+    h1 { margin: 0; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    }
+
+    .source {
+      margin: 6px 0 0;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
+    .summary {
+      margin-top: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      color: var(--muted);
+    }
+
+    .summary strong { color: var(--foreground); font-weight: 500; }
+
+    .notice {
+      margin-top: 16px;
+      padding: 10px 12px;
+      background: var(--error-surface);
+      color: var(--error);
+      border-radius: 6px;
+    }
+
+    .hidden { display: none !important; }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .controls {
+      margin-top: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: end;
+    }
+
+    .field {
+      display: grid;
+      gap: 5px;
+      min-width: min(280px, 100%);
+    }
+
+    .field label { color: var(--muted); }
+
+    select {
+      width: 100%;
+      padding: 8px 10px;
+      color: var(--foreground);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .tabs {
+      margin-top: 22px;
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tab {
+      padding: 8px 12px;
+      color: var(--muted);
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+    }
+
+    .tab[aria-selected="true"] {
+      color: var(--foreground);
+      border-bottom-color: var(--accent);
+    }
+
+    .panel { padding-top: 20px; }
+
+    .timeline-axis, .timeline-row {
+      display: grid;
+      grid-template-columns: 170px minmax(0, 1fr);
+      gap: 12px;
+      align-items: center;
+    }
+
+    .timeline-axis { margin-bottom: 8px; color: var(--muted); }
+
+    .ticks {
+      display: flex;
+      justify-content: space-between;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .timeline-row { min-height: var(--row-height); }
+
+    .lane-label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .lane-label small { color: var(--muted); }
+
+    .track {
+      position: relative;
+      height: 24px;
+      background-image: linear-gradient(to right, var(--border) 1px, transparent 1px);
+      background-size: 25% 100%;
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+    }
+
+    .span-bar {
+      position: absolute;
+      top: 3px;
+      height: 18px;
+      min-width: 4px;
+      padding: 0 5px;
+      border: 0;
+      border-radius: 4px;
+      color: var(--background);
+      background: var(--unknown);
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .span-bar.model { background: var(--model); }
+    .span-bar.tool { background: var(--tool); }
+    .span-bar.compact { background: var(--compact); }
+    .span-bar.history { background: var(--history); }
+
+    .span-bar.error {
+      color: var(--error);
+      background: var(--error-surface);
+    }
+
+    .span-bar.incomplete { outline: 2px dashed currentColor; outline-offset: 1px; }
+    .span-bar.selected { outline: 3px solid var(--foreground); outline-offset: 1px; }
+
+    .empty {
+      padding: 24px 0;
+      color: var(--muted);
+    }
+
+    .detail {
+      margin-top: 20px;
+      padding: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .detail-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px 18px;
+      margin: 0;
+    }
+
+    .detail-grid div { min-width: 0; }
+    .detail-grid dt { color: var(--muted); }
+    .detail-grid dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+
+    .attributes {
+      margin: 14px 0 0;
+      padding: 10px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: var(--surface-strong);
+      border-radius: 5px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 8px 7px;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--border);
+      overflow-wrap: anywhere;
+    }
+
+    th { color: var(--muted); font-weight: 500; }
+    tbody tr[data-span]:hover { background: var(--surface); }
+    tbody tr.selected { background: var(--surface-strong); }
+
+    .event-link {
+      padding: 0;
+      color: inherit;
+      background: transparent;
+      border: 0;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      cursor: pointer;
+    }
+
+    .status-error { color: var(--error); }
+
+    @media (max-width: 680px) {
+      .app { padding: 16px; }
+      .timeline-axis, .timeline-row { grid-template-columns: 104px minmax(0, 1fr); gap: 8px; }
+      .optional-column { display: none; }
+      th, td { padding: 7px 4px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header>
+      <h1>Mini Claude Code Trace Viewer</h1>
+      <p class="source" id="source-path"></p>
+      <div class="summary" id="summary" aria-live="polite"></div>
+      <div class="notice hidden" id="diagnostics" role="status"></div>
+    </header>
+
+    <section class="controls" aria-label="Trace selection">
+      <div class="field">
+        <label for="run-select">Trace run</label>
+        <select id="run-select"></select>
+      </div>
+      <div class="field">
+        <label for="query-select">User query</label>
+        <select id="query-select"></select>
+      </div>
+    </section>
+
+    <nav class="tabs" aria-label="Viewer mode">
+      <button class="tab" type="button" data-panel="timeline-panel" aria-selected="true">Timeline</button>
+      <button class="tab" type="button" data-panel="events-panel" aria-selected="false">Events</button>
+    </nav>
+
+    <section class="panel" id="timeline-panel">
+      <h2 class="sr-only">Span timeline</h2>
+      <div id="timeline"></div>
+      <section class="detail hidden" id="detail" aria-live="polite"></section>
+    </section>
+
+    <section class="panel hidden" id="events-panel">
+      <h2 class="sr-only">Raw event table</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Line</th>
+            <th>Seq</th>
+            <th class="optional-column">Time</th>
+            <th>Event</th>
+            <th>Kind</th>
+            <th>Status / duration</th>
+          </tr>
+        </thead>
+        <tbody id="event-rows"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script id="trace-data" type="application/json">__MINI_TRACE_DATA__</script>
+  <script>
+    (() => {
+      "use strict";
+
+      const dataNode = document.getElementById("trace-data");
+      const data = JSON.parse(dataNode.textContent);
+      const sourcePath = document.getElementById("source-path");
+      const summary = document.getElementById("summary");
+      const diagnostics = document.getElementById("diagnostics");
+      const runSelect = document.getElementById("run-select");
+      const querySelect = document.getElementById("query-select");
+      const timeline = document.getElementById("timeline");
+      const detail = document.getElementById("detail");
+      const eventRows = document.getElementById("event-rows");
+      let selectedSpanKey = null;
+
+      sourcePath.textContent = data.source_path;
+      renderDiagnostics();
+      populateRuns();
+
+      runSelect.addEventListener("change", () => {
+        selectedSpanKey = null;
+        populateQueries();
+      });
+      querySelect.addEventListener("change", () => {
+        selectedSpanKey = null;
+        renderSelectedQuery();
+      });
+
+      document.querySelectorAll(".tab").forEach((button) => {
+        button.addEventListener("click", () => {
+          document.querySelectorAll(".tab").forEach((candidate) => {
+            const active = candidate === button;
+            candidate.setAttribute("aria-selected", String(active));
+            document.getElementById(candidate.dataset.panel).classList.toggle("hidden", !active);
+          });
+        });
+      });
+
+      function currentRun() {
+        return data.runs[Number(runSelect.value)] || data.runs[0];
+      }
+
+      function currentQuery() {
+        const run = currentRun();
+        return run.queries[Number(querySelect.value)] || run.queries[0];
+      }
+
+      function populateRuns() {
+        runSelect.replaceChildren();
+        data.runs.forEach((run, index) => {
+          const option = document.createElement("option");
+          option.value = String(index);
+          const shortId = run.trace_id === "unknown" ? "unknown" : run.trace_id.slice(0, 12);
+          option.textContent = `${shortId} · ${formatTimestamp(run.started_at)}`;
+          runSelect.append(option);
+        });
+        populateQueries();
+      }
+
+      function populateQueries() {
+        querySelect.replaceChildren();
+        const run = currentRun();
+        run.queries.forEach((query, index) => {
+          const option = document.createElement("option");
+          option.value = String(index);
+          option.textContent = `${query.label} · ${formatTimestamp(query.timestamp)} · ${formatDuration(query.duration_ms)}`;
+          querySelect.append(option);
+        });
+        renderSummary(run);
+        renderSelectedQuery();
+      }
+
+      function renderSummary(run) {
+        const stats = run.stats;
+        summary.replaceChildren(
+          summaryItem("Queries", stats.query_count),
+          summaryItem("Model requests", stats.model_count),
+          summaryItem("Tool calls", stats.tool_count),
+          summaryItem("Issues", stats.issue_count),
+          summaryItem("Model time", formatDuration(stats.model_duration_ms)),
+        );
+      }
+
+      function summaryItem(label, value) {
+        const item = document.createElement("span");
+        const strong = document.createElement("strong");
+        strong.textContent = String(value);
+        item.append(`${label}: `, strong);
+        return item;
+      }
+
+      function renderDiagnostics() {
+        const parts = [];
+        const input = data.diagnostics;
+        if (input.malformed_lines.length) parts.push(`Malformed JSON lines: ${input.malformed_lines.join(", ")}`);
+        if (input.invalid_event_lines.length) parts.push(`Invalid event lines: ${input.invalid_event_lines.join(", ")}`);
+        if (input.invalid_timestamp_lines.length) parts.push(`Invalid timestamps: ${input.invalid_timestamp_lines.join(", ")}`);
+        diagnostics.textContent = parts.join(" · ");
+        diagnostics.classList.toggle("hidden", parts.length === 0);
+      }
+
+      function renderSelectedQuery() {
+        const query = currentQuery();
+        if (!query) {
+          timeline.innerHTML = '<p class="empty">This trace run has no displayable query.</p>';
+          eventRows.replaceChildren();
+          detail.classList.add("hidden");
+          return;
+        }
+        renderTimeline(query);
+        renderEvents(currentRun());
+        renderDetail(query);
+      }
+
+      function renderTimeline(query) {
+        timeline.replaceChildren();
+        const axis = document.createElement("div");
+        axis.className = "timeline-axis";
+        const axisLabel = document.createElement("span");
+        axisLabel.textContent = `${query.label} · ${query.status}${query.incomplete ? " · incomplete" : ""}`;
+        const ticks = document.createElement("div");
+        ticks.className = "ticks";
+        ticks.append(tick("0 ms"), tick(formatDuration(query.duration_ms / 2)), tick(formatDuration(query.duration_ms)));
+        axis.append(axisLabel, ticks);
+        timeline.append(axis);
+
+        if (!query.spans.length) {
+          const empty = document.createElement("p");
+          empty.className = "empty";
+          empty.textContent = "This query has no child spans.";
+          timeline.append(empty);
+          return;
+        }
+
+        query.spans.forEach((span) => {
+          const row = document.createElement("div");
+          row.className = "timeline-row";
+          const label = document.createElement("div");
+          label.className = "lane-label";
+          label.textContent = displayName(span);
+          const duration = document.createElement("small");
+          duration.textContent = ` ${formatDuration(span.duration_ms)}`;
+          label.append(duration);
+
+          const track = document.createElement("div");
+          track.className = "track";
+          const bar = document.createElement("button");
+          bar.type = "button";
+          bar.className = `span-bar ${categoryClass(span)}${span.status === "error" ? " error" : ""}${span.incomplete ? " incomplete" : ""}${selectedSpanKey === span.key ? " selected" : ""}`;
+          bar.dataset.span = span.key;
+          bar.textContent = displayName(span);
+          bar.setAttribute("aria-label", `${displayName(span)}, ${formatDuration(span.duration_ms)}, ${span.status}${span.incomplete ? ", incomplete" : ""}`);
+          const denominator = Math.max(query.duration_ms, 0.001);
+          const left = Math.min(100, Math.max(0, span.start_offset_ms / denominator * 100));
+          const width = Math.min(100 - left, Math.max(0.4, span.duration_ms / denominator * 100));
+          bar.style.left = `${left}%`;
+          bar.style.width = `${width}%`;
+          bar.addEventListener("click", () => selectSpan(span.key));
+          track.append(bar);
+          row.append(label, track);
+          timeline.append(row);
+        });
+      }
+
+      function renderEvents(run) {
+        eventRows.replaceChildren();
+        run.events.forEach((event) => {
+          const row = document.createElement("tr");
+          const fallbackQuery = run.queries.length === 1 && run.queries[0].id === "__ungrouped__"
+            ? "__ungrouped__"
+            : null;
+          const queryId = event.query_id || fallbackQuery;
+          const targetQuery = run.queries.find((candidate) => candidate.id === queryId);
+          const spanKey = event.span_id && targetQuery?.spans.some((span) => span.span_id === event.span_id)
+            ? `${queryId}:${event.span_id}`
+            : "";
+          if (spanKey && queryId) {
+            row.dataset.span = spanKey;
+          }
+          if (selectedSpanKey && spanKey === selectedSpanKey) row.classList.add("selected");
+          const eventCell = document.createElement("td");
+          if (spanKey && queryId) {
+            const eventButton = document.createElement("button");
+            eventButton.type = "button";
+            eventButton.className = "event-link";
+            eventButton.textContent = event.event;
+            eventButton.addEventListener("click", () => selectEventSpan(queryId, spanKey));
+            eventCell.append(eventButton);
+          } else {
+            eventCell.textContent = event.event;
+          }
+          row.append(
+            cell(event.line_number),
+            cell(event.sequence ?? "—"),
+            cell(formatTimestamp(event.timestamp), "optional-column"),
+            eventCell,
+            cell(event.kind),
+            cell(eventStatus(event), event.status === "error" || event.level === "error" ? "status-error" : ""),
+          );
+          eventRows.append(row);
+        });
+      }
+
+      function selectSpan(key) {
+        selectedSpanKey = key;
+        const query = currentQuery();
+        renderTimeline(query);
+        renderEvents(currentRun());
+        renderDetail(query);
+      }
+
+      function selectEventSpan(queryId, key) {
+        const run = currentRun();
+        const queryIndex = run.queries.findIndex((query) => query.id === queryId);
+        if (queryIndex >= 0 && Number(querySelect.value) !== queryIndex) {
+          querySelect.value = String(queryIndex);
+        }
+        selectSpan(key);
+      }
+
+      function renderDetail(query) {
+        const span = query.spans.find((candidate) => candidate.key === selectedSpanKey);
+        if (!span) {
+          detail.classList.add("hidden");
+          detail.replaceChildren();
+          return;
+        }
+        detail.classList.remove("hidden");
+        const heading = document.createElement("h2");
+        heading.textContent = displayName(span);
+        const list = document.createElement("dl");
+        list.className = "detail-grid";
+        addDetail(list, "Status", `${span.status}${span.incomplete ? " · incomplete" : ""}`);
+        addDetail(list, "Duration", formatDuration(span.duration_ms));
+        addDetail(list, "Sequence", `${span.start_sequence ?? "—"} → ${span.end_sequence ?? "—"}`);
+        addDetail(list, "Lines", `${span.start_line ?? "—"} → ${span.end_line ?? "—"}`);
+        addDetail(list, "Span ID", span.span_id);
+        addDetail(list, "Parent span", span.parent_span_id || "root");
+        const attributes = document.createElement("pre");
+        attributes.className = "attributes";
+        attributes.textContent = JSON.stringify(span.attributes, null, 2);
+        detail.replaceChildren(heading, list, attributes);
+      }
+
+      function addDetail(list, name, value) {
+        const wrapper = document.createElement("div");
+        const term = document.createElement("dt");
+        term.textContent = name;
+        const description = document.createElement("dd");
+        description.textContent = value;
+        wrapper.append(term, description);
+        list.append(wrapper);
+      }
+
+      function tick(value) {
+        const element = document.createElement("span");
+        element.textContent = value;
+        return element;
+      }
+
+      function cell(value, className = "") {
+        const element = document.createElement("td");
+        element.className = className;
+        element.textContent = String(value);
+        return element;
+      }
+
+      function displayName(span) {
+        if (span.event === "tool" && span.attributes.tool_name) return `Tool: ${span.attributes.tool_name}`;
+        return span.event;
+      }
+
+      function categoryClass(span) {
+        if (span.event.startsWith("model.")) return "model";
+        if (span.event === "tool") return "tool";
+        if (span.event.includes("compact")) return "compact";
+        if (span.event.startsWith("history.")) return "history";
+        return "unknown";
+      }
+
+      function eventStatus(event) {
+        const parts = [];
+        if (event.status) parts.push(event.status);
+        if (event.duration_ms != null) parts.push(formatDuration(event.duration_ms));
+        return parts.join(" · ") || "—";
+      }
+
+      function formatDuration(milliseconds) {
+        const value = Number(milliseconds || 0);
+        if (value >= 1000) return `${(value / 1000).toFixed(value >= 10000 ? 1 : 2)} s`;
+        if (value >= 1) return `${value.toFixed(value >= 100 ? 0 : 1)} ms`;
+        return `${value.toFixed(3)} ms`;
+      }
+
+      function formatTimestamp(value) {
+        if (!value) return "unknown time";
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return value;
+        return new Intl.DateTimeFormat(undefined, {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }).format(date);
+      }
+    })();
+  </script>
+</body>
+</html>

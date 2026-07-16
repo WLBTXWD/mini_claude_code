@@ -133,6 +133,27 @@ Prompt、thinking、工具输入和工具结果不会写入 Trace；API Key、Be
 `trace_level` 支持 `debug`、`info`、`warning`、`error`。代码中的注释重点说明
 span 并发关联、隐私边界和资源关闭原因，避免为显而易见的语句增加噪声。
 
+### Trace Viewer
+
+交互会话中使用 `/trace` 打开当前会话的离线时间线。也可以按会话 ID 前缀或
+JSONL 路径查看其他文件：
+
+```text
+/trace
+/trace 446549f7
+/trace "D:\path with spaces\trace.jsonl"
+```
+
+不启动聊天、不配置 API Key 时，可以使用独立入口：
+
+```bash
+.venv/Scripts/python main.py trace .traces/<session-id>.jsonl
+```
+
+Viewer 在系统临时目录生成一次性 HTML 快照并交给默认浏览器打开，不启动本地
+服务器，也不加载外部资源。页面按 `trace_id` 和 query 分组，提供耗时时间线与
+逐行事件表；损坏行、无效时间戳和未闭合 span 会显示为诊断信息。
+
 ## 测试
 
 ```bash
