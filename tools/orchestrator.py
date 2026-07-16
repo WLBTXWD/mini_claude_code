@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator
 
@@ -96,17 +97,39 @@ class ToolOrchestrator:
         tool_use_id = str(block.get("id", ""))
         raw_input = block.get("input", {})
 
-        tool = self.registry.find(tool_name)
-        if tool is None:
-            return MessageUpdate(message={
-                "role": "tool",
+        span_context = (
+            context.tracer.span("tool", {
+                "tool_name": tool_name,
                 "tool_call_id": tool_use_id,
-                "content": f"Tool not found: {tool_name}",
             })
-
-        if not isinstance(raw_input, dict):
-            raw_input = {}
-        result = await tool.execute(raw_input, context, self.permission_policy)
-        return MessageUpdate(
-            message=tool.map_tool_result_to_block(result, tool_use_id),
+            if context.tracer is not None
+            else nullcontext(None)
         )
+        # Each concurrent call owns this exact span handle. We never search for
+        # a "latest tool span", which could attach a result to a sibling call.
+        with span_context as tool_span:
+            tool = self.registry.find(tool_name)
+            if tool is None:
+                if tool_span is not None:
+                    tool_span.fail(f"tool not found: {tool_name}")
+                return MessageUpdate(message={
+                    "role": "tool",
+                    "tool_call_id": tool_use_id,
+                    "content": f"Tool not found: {tool_name}",
+                })
+
+            if not isinstance(raw_input, dict):
+                raw_input = {}
+            result = await tool.execute(raw_input, context, self.permission_policy)
+            if tool_span is not None:
+                tool_span.add_attributes(
+                    success=not result.is_error,
+                    result_length=len(result.output),
+                )
+                if result.is_error:
+                    # Tool output can contain file contents or shell stderr;
+                    # record only the failure class, never the raw result.
+                    tool_span.fail("tool execution returned an error")
+            return MessageUpdate(
+                message=tool.map_tool_result_to_block(result, tool_use_id),
+            )

@@ -33,6 +33,8 @@ class AppConfig:
     auto_compact_enabled: bool
     cwd: str
     project_root: str
+    trace_enabled: bool = True
+    trace_level: str = "info"
     config_path: str | None = None
 
 
@@ -43,6 +45,8 @@ _ALLOWED_FILE_KEYS = {
     "max_turns",
     "verify_ssl",
     "auto_compact_enabled",
+    "trace_enabled",
+    "trace_level",
 }
 
 
@@ -94,6 +98,19 @@ def load_app_config(
         file_values.get("auto_compact_enabled", True),
         "auto_compact_enabled",
     )
+    trace_enabled = _boolean(
+        env.get(
+            "MINI_CLAUDE_CODE_TRACE_ENABLED",
+            file_values.get("trace_enabled", True),
+        ),
+        "trace_enabled",
+    )
+    trace_level = env.get(
+        "MINI_CLAUDE_CODE_TRACE_LEVEL",
+        str(file_values.get("trace_level", "info")),
+    ).strip().lower()
+    if trace_level not in {"debug", "info", "warning", "error"}:
+        raise ConfigError("trace_level must be one of: debug, info, warning, error")
 
     return AppConfig(
         provider=provider,
@@ -105,6 +122,8 @@ def load_app_config(
         auto_compact_enabled=auto_compact,
         cwd=current_dir,
         project_root=project_root,
+        trace_enabled=trace_enabled,
+        trace_level=trace_level,
         config_path=str(config_path) if config_path.is_file() else None,
     )
 

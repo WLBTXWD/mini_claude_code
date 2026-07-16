@@ -33,6 +33,7 @@ class ToolUseContext:
     session: Any = None  # Explicit active session for session-aware tools.
     tool_registry: Any = None
     permission_policy: Any = None
+    tracer: Any = None
 
     def abort(self):
         self.abort_signal = True

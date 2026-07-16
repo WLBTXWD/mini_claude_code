@@ -7,6 +7,7 @@ from typing import Any, AsyncGenerator
 from cli.config import AppConfig, SUPPORTED_MODELS
 from history.store import HistoryStore
 from llm.client import LLMClient
+from observability import LocalTracer
 from state.session import SessionState
 from tools.permissions import PermissionPolicy
 from tools.registry import ToolRegistry, create_default_registry
@@ -25,6 +26,7 @@ class ActiveConversation:
     prompt_manager: PromptManager
     agent: AgentLoop
     messages: list[dict[str, Any]]
+    tracer: LocalTracer
 
 
 class AppRuntime:
@@ -93,19 +95,34 @@ class AppRuntime:
     def messages(self) -> list[dict[str, Any]]:
         return list(self._conversation.messages)
 
+    @property
+    def tracer(self) -> LocalTracer:
+        return self._conversation.tracer
+
     async def run_turn(self, user_message: str) -> AsyncGenerator[Any, None]:
         """Run one user turn while retaining conversation-owned agent state."""
 
         self._ensure_open()
         initial_messages = self._conversation.messages or None
-        async for event in self.agent.run(
-            user_message,
-            initial_messages=initial_messages,
-        ):
-            if isinstance(event, AgentResult):
-                self._reload_messages()
-            yield event
-        self._reload_messages()
+        with self.tracer.span("query", {
+            "model": self.session.model,
+            "user_message_length": len(user_message),
+            "resumed_message_count": len(initial_messages or []),
+        }) as query_span:
+            async for event in self.agent.run(
+                user_message,
+                initial_messages=initial_messages,
+            ):
+                if isinstance(event, AgentResult):
+                    query_span.add_attributes(
+                        reason=event.reason,
+                        turn_count=event.turn_count,
+                    )
+                    if event.reason in {"model_error", "prompt_too_long"}:
+                        query_span.fail(event.error or event.reason)
+                    self._reload_messages()
+                yield event
+            self._reload_messages()
 
     def clear_session(self) -> str:
         """Atomically replace the conversation and keep the selected model."""
@@ -117,7 +134,9 @@ class AppRuntime:
             self._new_session(model=selected_model),
             messages=[],
         )
-        self.history.flush(old_id)
+        with self.tracer.span("history.flush", {"reason": "clear"}):
+            self.history.flush(old_id)
+        self.tracer.close()
         self.history.reset_tail()
         self._conversation = conversation
         return old_id
@@ -139,7 +158,9 @@ class AppRuntime:
         session = self._new_session(model=selected_model, session_id=session_id)
         session.resume_session_id = session_id
         conversation = self._new_conversation(session, messages)
-        self.history.flush(self.session.session_id)
+        with self.tracer.span("history.flush", {"reason": "resume"}):
+            self.history.flush(self.session.session_id)
+        self.tracer.close()
         self.history.init_tail(session_id)
         self._conversation = conversation
         return len(messages)
@@ -157,6 +178,7 @@ class AppRuntime:
         conversation = self._new_conversation(
             session,
             self._conversation.messages,
+            tracer=self.tracer,
         )
         self.llm.model = model
         self._conversation = conversation
@@ -182,7 +204,11 @@ class AppRuntime:
 
     def flush_current_session(self) -> None:
         if not self._closed:
-            self.history.flush(self.session.session_id)
+            with self.tracer.span("history.flush", {"reason": "explicit"}):
+                self.history.flush(self.session.session_id)
+
+    def diagnostic_summary(self) -> dict[str, Any]:
+        return self.tracer.diagnostic_summary()
 
     async def aclose(self) -> None:
         """Flush disk state and close network resources deterministically."""
@@ -190,7 +216,10 @@ class AppRuntime:
         if self._closed:
             return
         self._closed = True
-        self.history.dispose()
+        self.tracer.emit("runtime.close")
+        with self.tracer.span("history.flush", {"reason": "runtime_close"}):
+            self.history.dispose()
+        self.tracer.close()
         close = getattr(self.llm, "aclose", None)
         if close is not None:
             await close()
@@ -217,7 +246,14 @@ class AppRuntime:
         self,
         session: SessionState,
         messages: list[dict[str, Any]],
+        tracer: LocalTracer | None = None,
     ) -> ActiveConversation:
+        active_tracer = tracer or LocalTracer(
+            self.config.project_root,
+            session.session_id,
+            enabled=self.config.trace_enabled,
+            min_level=self.config.trace_level,
+        )
         prompt_manager = PromptManager.from_session(session)
         agent = AgentLoop(
             self.llm,
@@ -226,12 +262,14 @@ class AppRuntime:
             session=session,
             tool_registry=self.tool_registry,
             permission_policy=self.permission_policy,
+            tracer=active_tracer,
         )
         return ActiveConversation(
             session=session,
             prompt_manager=prompt_manager,
             agent=agent,
             messages=list(messages),
+            tracer=active_tracer,
         )
 
     def _reload_messages(self) -> None:

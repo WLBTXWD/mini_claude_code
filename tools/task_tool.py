@@ -96,6 +96,7 @@ class TaskTool(Tool):
             session=session,
             tool_registry=context.tool_registry,
             permission_policy=context.permission_policy,
+            tracer=context.tracer,
         )
 
         if input_data.run_in_background:

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import json
 
 from cli.config import AppConfig
 from core.agent import AgentResult
@@ -128,6 +129,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.aclose()
 
             self.assertEqual(llm.close_count, 1)
+
+    async def test_model_failure_is_diagnosable_from_local_trace(self):
+        with tempfile.TemporaryDirectory() as root:
+            llm = ScriptedLLM([[]])
+            runtime = AppRuntime.create(make_config(root), llm_client=llm)
+
+            events = [event async for event in runtime.run_turn("private prompt")]
+            summary = runtime.diagnostic_summary()
+            trace_path = runtime.tracer.path
+            await runtime.aclose()
+
+            result = next(event for event in events if isinstance(event, AgentResult))
+            self.assertEqual(result.reason, "model_error")
+            trace_events = [
+                json.loads(line)
+                for line in trace_path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertTrue(any(
+                event["event"] == "model.request" and event.get("status") == "error"
+                for event in trace_events
+            ))
+            self.assertTrue(any(
+                event["event"] == "query" and event.get("status") == "error"
+                for event in trace_events
+            ))
+            self.assertNotIn("private prompt", trace_path.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(summary["error_count"], 1)
 
 
 if __name__ == "__main__":

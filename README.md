@@ -52,6 +52,8 @@ model: deepseek-v4-pro
 max_turns: 100
 verify_ssl: true
 auto_compact_enabled: true
+trace_enabled: true
+trace_level: info
 ```
 
 支持的环境变量覆盖项：
@@ -60,6 +62,8 @@ auto_compact_enabled: true
 - `DEEPSEEK_MODEL`
 - `MAX_TURNS`
 - `MINI_CLAUDE_CODE_VERIFY_SSL`
+- `MINI_CLAUDE_CODE_TRACE_ENABLED`
+- `MINI_CLAUDE_CODE_TRACE_LEVEL`
 
 优先级为：当前会话 `/model` 覆盖 > 环境变量 > 项目 YAML > 默认值。配置在
 启动时加载一次，当前不支持热加载。SSL 验证默认开启。
@@ -90,6 +94,7 @@ main.py
        ├─ AppConfig（启动时不可变快照）
        ├─ LLMClient（退出时确定性关闭）
        ├─ HistoryStore（退出时确定性落盘）
+       ├─ LocalTracer（本地结构化诊断与 span）
        └─ ActiveConversation
             ├─ SessionState
             ├─ PromptManager
@@ -112,10 +117,21 @@ llm/        DeepSeek OpenAI-compatible 客户端
 memory/     文件型长期记忆
 state/      SessionState 数据结构及兼容入口
 tools/      工具定义、注册和编排
+observability/ 本地 JSONL Trace、span 与敏感信息脱敏
 doc/        重构计划、源码研究与设计记录
 src/        Claude Code 本地源码研究快照（不参与 Mini 运行）
 tests/      离线特征测试与回归测试
 ```
+
+## 本地 Trace
+
+结构化 Trace 默认启用，写入项目 `.traces/<session-id>.jsonl`。每个事件包含
+递增序号、query/model/tool 等 span 的父子关系、耗时和有限的诊断属性。
+Prompt、thinking、工具输入和工具结果不会写入 Trace；API Key、Bearer token
+等敏感值还会在写入前递归脱敏。
+
+`trace_level` 支持 `debug`、`info`、`warning`、`error`。代码中的注释重点说明
+span 并发关联、隐私边界和资源关闭原因，避免为显而易见的语句增加噪声。
 
 ## 测试
 

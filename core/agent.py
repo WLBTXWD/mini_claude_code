@@ -11,6 +11,7 @@ while True:
 基于 AsyncGenerator 模式，yield 中间事件，return 最终状态。
 """
 import json
+import time
 import uuid as uuid_mod
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Literal, Optional
@@ -24,6 +25,7 @@ from .query_config import QueryConfig
 from .prompt_manager import PromptManager
 from state.session import SessionState, get_session
 from history.store import HistoryStore
+from observability import LocalTracer
 
 
 @dataclass
@@ -78,6 +80,7 @@ class AgentLoop:
         session: SessionState | None = None,
         tool_registry: ToolRegistry | None = None,
         permission_policy: PermissionPolicy | None = None,
+        tracer: LocalTracer | None = None,
     ):
         self.llm = llm_client
         self.tool_registry = tool_registry or create_default_registry()
@@ -85,6 +88,11 @@ class AgentLoop:
         # Explicit injection is the normal runtime path. The global fallback keeps
         # standalone AgentLoop usage compatible while callers migrate.
         self.session = session or get_session()
+        self.tracer = tracer or LocalTracer(
+            self.session.project_root or self.session.cwd or ".",
+            self.session.session_id,
+            enabled=False,
+        )
         self._compact_failures = [self.session.compact_consecutive_failures]
         self.compactor = ContextCompactor(
             model=self.session.model,
@@ -212,19 +220,40 @@ class AgentLoop:
                     )
 
                     async def compact_llm_call(messages: list[dict[str, Any]]) -> dict[str, Any]:
-                        return await self.llm.chat_completion(
-                            messages=messages,
-                            system_prompt="You summarize coding-agent conversations for context compaction.",
-                            tools=None,
-                            max_tokens=min(config.max_output_tokens, 16000),
-                            temperature=0.2,
-                        )
+                        with self.tracer.span("model.compact", {
+                            "model": self.session.model,
+                            "message_count": len(messages),
+                        }) as model_span:
+                            response = await self.llm.chat_completion(
+                                messages=messages,
+                                system_prompt="You summarize coding-agent conversations for context compaction.",
+                                tools=None,
+                                max_tokens=min(config.max_output_tokens, 16000),
+                                temperature=0.2,
+                            )
+                            model_span.add_attributes(
+                                output_length=len(str(response.get("content", "")))
+                            )
+                            return response
 
-                    compact_result = await self.compactor.compact_with_llm_to_messages(
-                        state.messages,
-                        compact_llm_call,
-                        self.read_file_state,
-                    )
+                    # Compaction is a distinct model operation; keeping its span
+                    # separate prevents it from being mistaken for the user query.
+                    with self.tracer.span("compact", {
+                        "pre_message_count": len(state.messages),
+                        "pre_tokens": pre_tokens,
+                    }) as compact_span:
+                        compact_result = await self.compactor.compact_with_llm_to_messages(
+                            state.messages,
+                            compact_llm_call,
+                            self.read_file_state,
+                        )
+                        if compact_result:
+                            compact_span.add_attributes(
+                                post_message_count=len(compact_result[0]),
+                                success=True,
+                            )
+                        else:
+                            compact_span.add_attributes(success=False)
                     if compact_result:
                         state.messages, result = compact_result
                         if self.history:
@@ -236,7 +265,7 @@ class AgentLoop:
                                     "post_message_count": result.post_compact_message_count,
                                 },
                             )
-                            self.history.flush(config.session_id)
+                            self._flush_history(config.session_id)
                         post_messages_for_model = self._prepare_model_messages(state, is_subagent)
                         result.pre_compact_token_count = pre_tokens
                         result.post_compact_token_count = self.compactor.estimate_request_tokens(
@@ -278,7 +307,7 @@ class AgentLoop:
                 )
                 if self.compactor.is_blocking(post_compact_tokens):
                     if self.history:
-                        self.history.flush(config.session_id)
+                        self._flush_history(config.session_id)
                     # Sync failures back to session before exit
                     self.session.compact_consecutive_failures = self._compact_failures[0]
                     yield AgentResult(
@@ -329,7 +358,7 @@ class AgentLoop:
 
             if final_event is None:
                 if self.history:
-                    self.history.flush(config.session_id)
+                    self._flush_history(config.session_id)
                 self.session.compact_consecutive_failures = self._compact_failures[0]
                 yield AgentResult(reason="model_error", error="No response from model")
                 return
@@ -374,6 +403,7 @@ class AgentLoop:
                     session=self.session,
                     tool_registry=active_registry,
                     permission_policy=self.permission_policy,
+                    tracer=self.tracer,
                 )
 
                 async for tool_event in self._execute_tool_calls(
@@ -393,7 +423,7 @@ class AgentLoop:
                 # 检查 max_turns
                 if state.turn_count >= max_turns:
                     if self.history:
-                        self.history.flush(config.session_id)
+                        self._flush_history(config.session_id)
                     self.session.compact_consecutive_failures = self._compact_failures[0]
                     yield AgentResult(
                         reason="max_turns",
@@ -418,7 +448,7 @@ class AgentLoop:
                 self.session.total_turns += state.turn_count
 
                 if self.history:
-                    self.history.flush(config.session_id)
+                    self._flush_history(config.session_id)
                 self.session.compact_consecutive_failures = self._compact_failures[0]
                 yield AgentResult(
                     reason="completed",
@@ -451,24 +481,46 @@ class AgentLoop:
         tool_schemas: list[dict[str, Any]],
         max_tokens: int,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        async for event in self.llm.chat_completion_stream(
-            messages=messages,
-            system_prompt=system_prompt,
-            tools=tool_schemas,
-            max_tokens=max_tokens,
-        ):
-            event_type = event.get("type")
-            if event_type == "thinking_delta":
-                turn.thinking += str(event.get("text", ""))
-                yield {"type": "thinking", "content": event.get("text", "")}
-            elif event_type == "text_delta":
-                yield {"type": "text", "content": event.get("text", "")}
-            elif event_type == "final":
-                turn.final_event = event
-                turn.content = str(event.get("content", ""))
-                turn.thinking = str(event.get("thinking", turn.thinking))
-                calls = event.get("tool_calls", [])
-                turn.tool_calls = calls if isinstance(calls, list) else []
+        with self.tracer.span("model.request", {
+            "model": self.session.model,
+            "message_count": len(messages),
+            "tool_schema_count": len(tool_schemas),
+        }) as model_span:
+            first_token_at: float | None = None
+            started_at = time.perf_counter()
+            async for event in self.llm.chat_completion_stream(
+                messages=messages,
+                system_prompt=system_prompt,
+                tools=tool_schemas,
+                max_tokens=max_tokens,
+            ):
+                event_type = event.get("type")
+                if event_type in {"thinking_delta", "text_delta"} and first_token_at is None:
+                    first_token_at = time.perf_counter()
+                if event_type == "thinking_delta":
+                    turn.thinking += str(event.get("text", ""))
+                    yield {"type": "thinking", "content": event.get("text", "")}
+                elif event_type == "text_delta":
+                    yield {"type": "text", "content": event.get("text", "")}
+                elif event_type == "final":
+                    turn.final_event = event
+                    turn.content = str(event.get("content", ""))
+                    turn.thinking = str(event.get("thinking", turn.thinking))
+                    calls = event.get("tool_calls", [])
+                    turn.tool_calls = calls if isinstance(calls, list) else []
+                    usage = event.get("usage", {})
+                    model_span.add_attributes(
+                        input_tokens=usage.get("input_tokens", 0),
+                        output_tokens=usage.get("output_tokens", 0),
+                        has_tool_calls=bool(turn.tool_calls),
+                        output_length=len(turn.content),
+                    )
+            if first_token_at is not None:
+                model_span.add_attributes(
+                    ttft_ms=round((first_token_at - started_at) * 1000, 3)
+                )
+            if turn.final_event is None:
+                model_span.fail("model stream ended without a final event")
 
     def _build_content_blocks(self, turn: ModelTurn) -> list[dict[str, Any]]:
         blocks: list[dict[str, Any]] = []
@@ -550,6 +602,12 @@ class AgentLoop:
                     session_id=session_id,
                 )
             yield {"type": "tool_result", "message": update.message}
+
+    def _flush_history(self, session_id: str) -> None:
+        if not self.history:
+            return
+        with self.tracer.span("history.flush", {"session_id": session_id}):
+            self.history.flush(session_id)
 
     def _get_prepended_context_messages(
         self,

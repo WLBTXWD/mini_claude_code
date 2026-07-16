@@ -22,6 +22,8 @@ class ConfigTests(unittest.TestCase):
                     "max_turns: 12",
                     "verify_ssl: false",
                     "auto_compact_enabled: false",
+                    "trace_enabled: false",
+                    "trace_level: warning",
                 ]),
                 encoding="utf-8",
             )
@@ -41,6 +43,8 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.max_turns, 7)
             self.assertTrue(config.verify_ssl)
             self.assertFalse(config.auto_compact_enabled)
+            self.assertFalse(config.trace_enabled)
+            self.assertEqual(config.trace_level, "warning")
             self.assertTrue(os.path.samefile(
                 config.config_path,
                 Path(config_dir, "config.yaml"),
@@ -59,6 +63,25 @@ class ConfigTests(unittest.TestCase):
             )
 
             self.assertTrue(config.verify_ssl)
+            self.assertTrue(config.trace_enabled)
+            self.assertEqual(config.trace_level, "info")
+
+    def test_trace_environment_overrides_file_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            config_dir = Path(root, ".mini_claude_code")
+            config_dir.mkdir()
+            Path(config_dir, "config.yaml").write_text(
+                "trace_enabled: false\ntrace_level: warning\n",
+                encoding="utf-8",
+            )
+            config = load_app_config(cwd=root, environ={
+                "DEEPSEEK_API_KEY": "key",
+                "MINI_CLAUDE_CODE_TRACE_ENABLED": "true",
+                "MINI_CLAUDE_CODE_TRACE_LEVEL": "error",
+            })
+
+            self.assertTrue(config.trace_enabled)
+            self.assertEqual(config.trace_level, "error")
 
     def test_load_config_rejects_api_key_in_yaml(self):
         with tempfile.TemporaryDirectory() as root:

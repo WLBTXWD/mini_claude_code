@@ -10,6 +10,7 @@ import asyncio
 import json
 import uuid
 from typing import Any, AsyncGenerator, Callable
+from contextlib import nullcontext
 
 from core.agent import AgentLoop, AgentResult
 from core.prompt_manager import PromptManager
@@ -77,11 +78,13 @@ class SubAgentRunner:
         session: Any,
         tool_registry: ToolRegistry | None = None,
         permission_policy: PermissionPolicy | None = None,
+        tracer: Any = None,
     ):
         self.llm = llm_client
         self.session = session
         self.tool_registry = tool_registry or create_default_registry()
         self.permission_policy = permission_policy or PermissionPolicy()
+        self.tracer = tracer
 
     async def run(
         self,
@@ -118,6 +121,7 @@ class SubAgentRunner:
             session=self.session,
             tool_registry=self.tool_registry,
             permission_policy=self.permission_policy,
+            tracer=self.tracer,
         )
 
         # 隔离 read_file_state (对应 cloneFileStateCache)
@@ -127,22 +131,38 @@ class SubAgentRunner:
         usage: dict[str, int] = {}
         tool_call_count = 0
 
-        async for event in agent.run(
-            user_message=user_prompt,
-            system_prompt_override=system_prompt,
-            tool_filter=tool_filter,
-            max_turns_override=agent_def.max_turns,
-        ):
-            if isinstance(event, AgentResult):
-                content = event.total_output or ""
-                tool_call_count = event.turn_count
-            elif isinstance(event, dict):
-                if event.get("type") == "text":
+        span_context = (
+            self.tracer.span("subagent", {
+                "agent_id": agent_id,
+                "agent_type": agent_def.agent_type,
+                "prompt_length": len(user_prompt),
+            })
+            if self.tracer is not None
+            else nullcontext(None)
+        )
+        with span_context as subagent_span:
+            async for event in agent.run(
+                user_message=user_prompt,
+                system_prompt_override=system_prompt,
+                tool_filter=tool_filter,
+                max_turns_override=agent_def.max_turns,
+            ):
+                if isinstance(event, AgentResult):
+                    content = event.total_output or ""
+                    tool_call_count = event.turn_count
+                    if subagent_span is not None:
+                        subagent_span.add_attributes(
+                            reason=event.reason,
+                            turn_count=event.turn_count,
+                        )
+                elif isinstance(event, dict) and event.get("type") == "text":
                     content += event.get("content", "")
-                elif event.get("type") == "final":
-                    pass  # Will be handled by AgentResult
 
-        subagent_history.flush_all()
+        if self.tracer is not None:
+            with self.tracer.span("history.flush", {"scope": "subagent"}):
+                subagent_history.flush_all()
+        else:
+            subagent_history.flush_all()
         return content, usage, tool_call_count
 
     async def run_background(

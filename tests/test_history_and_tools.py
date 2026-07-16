@@ -8,6 +8,7 @@ from unittest import mock
 from pydantic import BaseModel, Field
 
 from history.store import HistoryStore
+from observability import LocalTracer
 from state.session import SessionState
 from tools.base import Tool, ToolResult, ToolUseContext
 from tools.orchestrator import ToolOrchestrator
@@ -220,15 +221,32 @@ class ToolOrchestratorCharacterizationTests(unittest.IsolatedAsyncioTestCase):
         ])
         orchestrator = ToolOrchestrator(registry)
 
-        updates = [
-            update async for update in orchestrator.run_tools(
-                [
-                    {"id": "slow-id", "name": "Slow", "input": {"label": "slow", "delay": 0.03}},
-                    {"id": "fast-id", "name": "Fast", "input": {"label": "fast", "delay": 0.001}},
-                ],
-                ToolUseContext(session_id="test", cwd="."),
-            )
-        ]
+        with tempfile.TemporaryDirectory() as root:
+            tracer = LocalTracer(root, "test")
+            with tracer.span("query") as query_span:
+                updates = [
+                    update async for update in orchestrator.run_tools(
+                        [
+                            {"id": "slow-id", "name": "Slow", "input": {"label": "slow", "delay": 0.03}},
+                            {"id": "fast-id", "name": "Fast", "input": {"label": "fast", "delay": 0.001}},
+                        ],
+                        ToolUseContext(session_id="test", cwd=".", tracer=tracer),
+                    )
+                ]
+            trace_events = [
+                json.loads(line)
+                for line in tracer.path.read_text(encoding="utf-8").splitlines()
+            ]
+            tool_starts = [
+                event for event in trace_events
+                if event["event"] == "tool" and event["kind"] == "span_start"
+            ]
+            self.assertEqual(len({event["span_id"] for event in tool_starts}), 2)
+            self.assertTrue(all(
+                event["parent_span_id"] == query_span.span_id
+                for event in tool_starts
+            ))
+            tracer.close()
 
         self.assertEqual([u.message["tool_call_id"] for u in updates], ["fast-id", "slow-id"])
         self.assertEqual(calls, ["fast", "slow"])
