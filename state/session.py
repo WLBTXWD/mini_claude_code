@@ -22,8 +22,14 @@ class SessionState:
     model: str = "claude-sonnet-4-6"
     max_turns: int = 100
     auto_compact_enabled: bool = True
+    compact_consecutive_failures: int = 0
     api_key: str = ""
     base_url: str = "https://api.anthropic.com/v1"
+
+    # Plan Mode 状态
+    permission_mode: str = "default"  # "default" | "plan"
+    pre_plan_mode: str = "default"    # 进入 plan 前的模式，退出时恢复
+    plan_slug: str = ""               # plan 文件名标识（基于 session_id）
 
     def reset_cost(self):
         self.total_cost_usd = 0.0

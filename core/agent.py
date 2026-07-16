@@ -67,11 +67,16 @@ class AgentLoop:
     ):
         self.llm = llm_client
         self.orchestrator = ToolOrchestrator()
-        self.compactor = ContextCompactor()
         self.session = get_session()
+        self._compact_failures = [self.session.compact_consecutive_failures]
+        self.compactor = ContextCompactor(
+            model=self.session.model,
+            external_failure_counter=self._compact_failures,
+        )
         self.history = history_store
         self.prompt_manager = prompt_manager or PromptManager.from_session(self.session)
         self.read_file_state: dict[str, Any] = {}
+        self._wrote_context = False
 
     async def run(
         self,
@@ -183,6 +188,7 @@ class AgentLoop:
                     messages_for_model,
                     system_prompt,
                     tool_schemas,
+                    query_source=config.query_source,
                 ):
                     pre_count = len(state.messages)
                     pre_tokens = self.compactor.estimate_request_tokens(
@@ -239,11 +245,37 @@ class AgentLoop:
                             "pre_message_count": pre_count,
                         }
 
+                # Blocking limit & warning check (after compact attempt)
+                messages_for_model = _messages_for_model()
+                post_compact_tokens = self.compactor.estimate_request_tokens(
+                    messages_for_model,
+                    system_prompt,
+                    tool_schemas,
+                )
+                if self.compactor.is_blocking(post_compact_tokens):
+                    if self.history:
+                        self.history.flush(config.session_id)
+                    # Sync failures back to session before exit
+                    self.session.compact_consecutive_failures = self._compact_failures[0]
+                    yield AgentResult(
+                        reason="prompt_too_long",
+                        turn_count=state.turn_count,
+                    )
+                    return
+                elif self.compactor.is_warning(post_compact_tokens):
+                    yield {
+                        "type": "warning",
+                        "message": (
+                            f"Context approaching limit (~{post_compact_tokens} tokens). "
+                            "Consider starting a new session."
+                        ),
+                    }
+
             # ================================================
             # 2. 调用模型 (流式)
             # ================================================
             messages_for_model = _messages_for_model()
-            if self.history and not is_subagent:
+            if self.history and not is_subagent and not self._wrote_context:
                 self.history.write_system_prompt(
                     system_prompt,
                     session_id=config.session_id,
@@ -256,6 +288,7 @@ class AgentLoop:
                         str(context_message.get("content", "")),
                         session_id=config.session_id,
                     )
+                self._wrote_context = True
 
             stream_content = ""
             stream_thinking = ""
@@ -283,6 +316,7 @@ class AgentLoop:
             if final_event is None:
                 if self.history:
                     self.history.flush(config.session_id)
+                self.session.compact_consecutive_failures = self._compact_failures[0]
                 yield AgentResult(reason="model_error", error="No response from model")
                 return
 
@@ -294,6 +328,11 @@ class AgentLoop:
                 self.session.total_input_tokens += input_tokens
             if output_tokens:
                 self.session.total_output_tokens += output_tokens
+
+            # Anchored token estimation: use real API usage as calibration point
+            model_msg_count = len(messages_for_model)
+            if input_tokens > 0 and model_msg_count > 0:
+                self.compactor.set_token_anchor(input_tokens, model_msg_count)
 
             # 构建 content blocks 用于历史记录 (匹配 PRD 格式)
             content_blocks: list[dict[str, Any]] = []
@@ -391,6 +430,7 @@ class AgentLoop:
                 if state.turn_count >= max_turns:
                     if self.history:
                         self.history.flush(config.session_id)
+                    self.session.compact_consecutive_failures = self._compact_failures[0]
                     yield AgentResult(
                         reason="max_turns",
                         turn_count=state.turn_count,
@@ -415,6 +455,7 @@ class AgentLoop:
 
                 if self.history:
                     self.history.flush(config.session_id)
+                self.session.compact_consecutive_failures = self._compact_failures[0]
                 yield AgentResult(
                     reason="completed",
                     turn_count=state.turn_count,

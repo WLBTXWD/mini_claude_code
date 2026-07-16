@@ -15,3 +15,4 @@ class QueryConfig:
     auto_compact_enabled: bool = True
     streaming_enabled: bool = True
     max_output_tokens: int = 16000
+    query_source: str = "user"  # "user" | "compact" | "session_memory"

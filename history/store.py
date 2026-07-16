@@ -146,8 +146,9 @@ class HistoryStore:
     放在项目根目录的 .mini_claude_code/ 下。
     """
 
-    def __init__(self, project_root: str = "."):
+    def __init__(self, project_root: str = ".", subagent_id: Optional[str] = None):
         self.project_root = project_root
+        self.subagent_id = subagent_id
         self._dir = _history_dir(project_root)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._last_uuid: Optional[str] = None
@@ -155,12 +156,20 @@ class HistoryStore:
 
     # ===================== 写入 =====================
 
+    def _resolve_path(self, session_id: str) -> Path:
+        """Resolve the JSONL file path for a session.
+
+        When subagent_id is set, writes go to subagents/agent-<id>.jsonl.
+        Otherwise uses the standard <sessionId>.jsonl at root.
+        """
+        if self.subagent_id:
+            return self._dir / "subagents" / f"agent-{self.subagent_id}.jsonl"
+        return _session_path(session_id, self.project_root)
+
     def _get_writer(self, session_id: str) -> BatchedWriter:
         """获取或创建 session 对应的 BatchedWriter"""
         if session_id not in self._writers:
-            self._writers[session_id] = BatchedWriter(
-                _session_path(session_id, self.project_root)
-            )
+            self._writers[session_id] = BatchedWriter(self._resolve_path(session_id))
         return self._writers[session_id]
 
     def _append_line(self, session_id: str, entry: HistoryEntry):

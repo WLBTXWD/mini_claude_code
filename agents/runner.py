@@ -13,6 +13,7 @@ from typing import Any, AsyncGenerator, Callable
 
 from core.agent import AgentLoop, AgentResult
 from core.prompt_manager import PromptManager
+from history.store import HistoryStore
 from tools.base import ToolUseContext
 from tools.registry import get_all_tools
 from .types import AgentDefinition, AgentTask
@@ -83,10 +84,23 @@ class SubAgentRunner:
         tool_filter = resolve_agent_tools(agent_def)
         system_prompt = agent_def.system_prompt
 
-        # AgentLoop with no history (对应 createSubagentContext: 隔离的 context)
+        # Generate subagent ID and create dedicated history store
+        agent_id = uuid.uuid4().hex[:8]
+        subagent_history = HistoryStore(
+            project_root=parent_context.cwd,
+            subagent_id=agent_id,
+        )
+
+        # Record fork context
+        subagent_history.write_system_prompt(
+            f"[SubAgent: {agent_def.agent_type}] Forked from parent session",
+            session_id="",
+        )
+
+        # AgentLoop with subagent history (对应 createSubagentContext: 隔离的 context)
         agent = AgentLoop(
             llm_client=self.llm,
-            history_store=None,    # 子 agent 不写主 session 历史
+            history_store=subagent_history,
             prompt_manager=None,   # system_prompt_override 替代
         )
 
@@ -112,6 +126,7 @@ class SubAgentRunner:
                 elif event.get("type") == "final":
                     pass  # Will be handled by AgentResult
 
+        subagent_history.flush_all()
         return content, usage, tool_call_count
 
     async def run_background(
