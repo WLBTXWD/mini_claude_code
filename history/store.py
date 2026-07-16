@@ -5,6 +5,7 @@
 格式: JSONL, 每行一个 JSON 对象, parentUuid → uuid 单链表
 """
 import asyncio
+import copy
 import json
 import os
 import uuid as uuid_mod
@@ -151,7 +152,7 @@ class HistoryStore:
         self.subagent_id = subagent_id
         self._dir = _history_dir(project_root)
         self._dir.mkdir(parents=True, exist_ok=True)
-        self._last_uuid: Optional[str] = None
+        self._session_tails: dict[str, Optional[str]] = {}
         self._writers: dict[str, BatchedWriter] = {}
 
     # ===================== 写入 =====================
@@ -177,16 +178,22 @@ class HistoryStore:
         line = json.dumps(entry.to_dict(), ensure_ascii=False)
         writer.write(line + "\n")
 
+    def _tail(self, session_id: str) -> Optional[str]:
+        return self._session_tails.get(session_id)
+
+    def _set_tail(self, session_id: str, value: Optional[str]) -> None:
+        self._session_tails[session_id] = value
+
     def write_user_message(self, content: str, session_id: str) -> HistoryEntry:
         """记录用户消息"""
         entry = HistoryEntry(
             type="user",
             message={"role": "user", "content": content},
-            parent_uuid=self._last_uuid,
+            parent_uuid=self._tail(session_id),
             session_id=session_id,
         )
         self._append_line(session_id, entry)
-        self._last_uuid = entry.uuid
+        self._set_tail(session_id, entry.uuid)
         return entry
 
     def write_system_prompt(self, system_prompt: str, session_id: str) -> HistoryEntry:
@@ -194,11 +201,11 @@ class HistoryStore:
         entry = HistoryEntry(
             type="system_prompt",
             message={"role": "system", "content": system_prompt},
-            parent_uuid=self._last_uuid,
+            parent_uuid=self._tail(session_id),
             session_id=session_id,
         )
         self._append_line(session_id, entry)
-        self._last_uuid = entry.uuid
+        self._set_tail(session_id, entry.uuid)
         return entry
 
     def write_user_context_message(self, content: str, session_id: str) -> HistoryEntry:
@@ -210,11 +217,11 @@ class HistoryStore:
                 "content": content,
                 "is_request_context": True,
             },
-            parent_uuid=self._last_uuid,
+            parent_uuid=self._tail(session_id),
             session_id=session_id,
         )
         self._append_line(session_id, entry)
-        self._last_uuid = entry.uuid
+        self._set_tail(session_id, entry.uuid)
         return entry
 
     def write_tool_result(
@@ -236,13 +243,13 @@ class HistoryStore:
                     "content": result_content,
                 }],
             },
-            parent_uuid=self._last_uuid,
+            parent_uuid=self._tail(session_id),
             session_id=session_id,
             source_tool_assistant_uuid=assistant_uuid,
             tool_use_result=extra,
         )
         self._append_line(session_id, entry)
-        self._last_uuid = entry.uuid
+        self._set_tail(session_id, entry.uuid)
         return entry
 
     def write_assistant_blocks(
@@ -273,19 +280,39 @@ class HistoryStore:
                     "usage": usage,
                     "stop_details": None,
                 },
-                parent_uuid=self._last_uuid,
+                parent_uuid=self._tail(session_id),
                 session_id=session_id,
             )
             self._append_line(session_id, entry)
-            self._last_uuid = entry.uuid
+            self._set_tail(session_id, entry.uuid)
             entries.append(entry)
         return entries
+
+    def write_compact_boundary(
+        self,
+        messages: list[dict[str, Any]],
+        session_id: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> HistoryEntry:
+        """Persist the active post-compact context as a new chain root."""
+        entry = HistoryEntry(
+            type="compact_boundary",
+            message={
+                "messages": copy.deepcopy(messages),
+                "metadata": dict(metadata or {}),
+            },
+            parent_uuid=None,
+            session_id=session_id,
+        )
+        self._append_line(session_id, entry)
+        self._set_tail(session_id, entry.uuid)
+        return entry
 
     # ===================== 读取 =====================
 
     def load_session(self, session_id: str) -> list[HistoryEntry]:
         """加载一个 session 的全部记录"""
-        path = _session_path(session_id, self.project_root)
+        path = self._resolve_path(session_id)
         if not path.exists():
             return []
         entries = []
@@ -342,7 +369,12 @@ class HistoryStore:
         pending_meta: dict[str, dict[str, Any]] = {}
 
         for e in chain:
-            if e.type == "user" and e.source_tool_assistant_uuid:
+            if e.type == "compact_boundary":
+                self._flush_pending(result, pending_blocks, pending_meta)
+                snapshot = e.message.get("messages", [])
+                if isinstance(snapshot, list):
+                    result = copy.deepcopy(snapshot)
+            elif e.type == "user" and e.source_tool_assistant_uuid:
                 # tool_result → 先 flush pending assistant (result 总是在 assistant 之后)
                 self._flush_pending(result, pending_blocks, pending_meta)
                 content_list = e.message.get("content", [])
@@ -477,10 +509,13 @@ class HistoryStore:
     def init_tail(self, session_id: str):
         """从已有 session 文件恢复链尾（用于 resume）"""
         entries = self.load_session(session_id)
-        self._last_uuid = entries[-1].uuid if entries else None
+        self._set_tail(session_id, entries[-1].uuid if entries else None)
 
-    def reset_tail(self):
-        self._last_uuid = None
+    def reset_tail(self, session_id: str | None = None):
+        if session_id is None:
+            self._session_tails.clear()
+        else:
+            self._session_tails.pop(session_id, None)
 
 
 # ============================================================

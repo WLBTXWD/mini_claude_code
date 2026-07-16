@@ -8,6 +8,8 @@ from cli.config import AppConfig, SUPPORTED_MODELS
 from history.store import HistoryStore
 from llm.client import LLMClient
 from state.session import SessionState
+from tools.permissions import PermissionPolicy
+from tools.registry import ToolRegistry, create_default_registry
 
 from .agent import AgentLoop, AgentResult
 from .prompt_manager import PromptManager
@@ -33,10 +35,14 @@ class AppRuntime:
         config: AppConfig,
         llm_client: Any,
         history_store: HistoryStore,
+        tool_registry: ToolRegistry | None = None,
+        permission_policy: PermissionPolicy | None = None,
     ) -> None:
         self.config = config
         self.llm = llm_client
         self.history = history_store
+        self.tool_registry = tool_registry or create_default_registry()
+        self.permission_policy = permission_policy or PermissionPolicy()
         self._closed = False
         self._conversation = self._new_conversation(
             self._new_session(model=config.model),
@@ -49,6 +55,8 @@ class AppRuntime:
         config: AppConfig,
         llm_client: Any | None = None,
         history_store: HistoryStore | None = None,
+        tool_registry: ToolRegistry | None = None,
+        permission_policy: PermissionPolicy | None = None,
     ) -> "AppRuntime":
         llm = llm_client
         if llm is None:
@@ -61,7 +69,13 @@ class AppRuntime:
         history = history_store
         if history is None:
             history = HistoryStore(config.project_root)
-        return cls(config=config, llm_client=llm, history_store=history)
+        return cls(
+            config=config,
+            llm_client=llm,
+            history_store=history,
+            tool_registry=tool_registry,
+            permission_policy=permission_policy,
+        )
 
     @property
     def session(self) -> SessionState:
@@ -210,6 +224,8 @@ class AppRuntime:
             history_store=self.history,
             prompt_manager=prompt_manager,
             session=session,
+            tool_registry=self.tool_registry,
+            permission_policy=self.permission_policy,
         )
         return ActiveConversation(
             session=session,

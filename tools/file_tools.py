@@ -36,6 +36,12 @@ Results show line numbers starting at 1.""",
             input_schema=FileReadInput,
         )
 
+    def is_concurrent_safe(self, parsed_input: FileReadInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: FileReadInput) -> bool:
+        return True
+
     async def call(self, input_data: FileReadInput, context: ToolUseContext) -> ToolResult:
         path = input_data.file_path
         if not os.path.isabs(path):

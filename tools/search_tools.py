@@ -29,6 +29,12 @@ Returns matching file paths sorted by modification time.""",
             input_schema=GlobInput,
         )
 
+    def is_concurrent_safe(self, parsed_input: GlobInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: GlobInput) -> bool:
+        return True
+
     async def call(self, input_data: GlobInput, context: ToolUseContext) -> ToolResult:
         search_path = input_data.path
         if not os.path.isabs(search_path):
@@ -54,6 +60,12 @@ Prefer Grep over `grep`/`rg` in Bash.
 Supports full regex syntax. Filter with glob pattern.""",
             input_schema=GrepInput,
         )
+
+    def is_concurrent_safe(self, parsed_input: GrepInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: GrepInput) -> bool:
+        return True
 
     async def call(self, input_data: GrepInput, context: ToolUseContext) -> ToolResult:
         search_path = input_data.path

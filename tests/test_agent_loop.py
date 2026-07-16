@@ -1,8 +1,14 @@
 import unittest
+import tempfile
+
+from pydantic import BaseModel
 
 from core.agent import AgentLoop, AgentResult
 from core.prompt_manager import PromptContext, PromptManager
+from history.store import HistoryStore
 import state.session as session_state
+from tools.base import Tool, ToolResult, ToolUseContext
+from tools.registry import ToolRegistry
 
 
 def final_event(content="", tool_calls=None):
@@ -27,6 +33,18 @@ class ScriptedLLM:
         events = self.responses.pop(0)
         for event in events:
             yield event
+
+
+class EchoInput(BaseModel):
+    text: str
+
+
+class EchoTool(Tool):
+    def __init__(self):
+        super().__init__("Echo", "Echo input text", EchoInput)
+
+    async def call(self, input_data: EchoInput, context: ToolUseContext) -> ToolResult:
+        return ToolResult(output=f"echo:{input_data.text}")
 
 
 class AgentLoopCharacterizationTests(unittest.IsolatedAsyncioTestCase):
@@ -109,6 +127,49 @@ class AgentLoopCharacterizationTests(unittest.IsolatedAsyncioTestCase):
         result = next(event for event in events if isinstance(event, AgentResult))
         self.assertEqual(result.reason, "model_error")
         self.assertEqual(result.error, "No response from model")
+
+    async def test_injected_tool_round_trip_persists_a_resumable_state_machine(self):
+        tool_call = {
+            "id": "echo-call",
+            "name": "Echo",
+            "input": {"text": "hello"},
+        }
+        llm = ScriptedLLM([
+            [final_event(tool_calls=[tool_call])],
+            [final_event("finished")],
+        ])
+
+        with tempfile.TemporaryDirectory() as root:
+            history = HistoryStore(root)
+            agent = AgentLoop(
+                llm,
+                history_store=history,
+                prompt_manager=self.prompt_manager,
+                tool_registry=ToolRegistry([EchoTool()]),
+            )
+
+            events = [event async for event in agent.run("echo this")]
+            history.flush("agent-test")
+
+            self.assertEqual(len(llm.calls), 2)
+            self.assertEqual(
+                [schema["function"]["name"] for schema in llm.calls[0]["tools"]],
+                ["Echo"],
+            )
+            self.assertEqual(llm.calls[1]["messages"][-1], {
+                "role": "tool",
+                "tool_call_id": "echo-call",
+                "content": "echo:hello",
+            })
+            result = next(event for event in events if isinstance(event, AgentResult))
+            self.assertEqual(result.total_output, "finished")
+
+            resumed = HistoryStore(root).get_messages_for_model("agent-test")
+            self.assertEqual([message["role"] for message in resumed], [
+                "user", "assistant", "tool", "assistant",
+            ])
+            self.assertEqual(resumed[-1]["content"], "finished")
+            history.dispose()
 
 
 if __name__ == "__main__":

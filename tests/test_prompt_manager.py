@@ -7,6 +7,7 @@ from unittest import mock
 from core.agent import AgentLoop
 from core.prompt_manager import PromptContext, PromptManager
 from history.store import HistoryStore
+from state.session import SessionState
 
 
 class PromptManagerTests(unittest.TestCase):
@@ -187,6 +188,7 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake_llm.compact_calls), 1)
         model_messages = fake_llm.calls[0]["messages"]
         self.assertIn("<compact-summary>", model_messages[0]["content"])
+        self.assertNotIn("_is_compact_boundary", model_messages[0])
         self.assertIn("Summary for continuing work", model_messages[0]["content"])
         self.assertIn("Recent file context", model_messages[1]["content"])
         self.assertEqual(model_messages[-1], {"role": "user", "content": "continue"})
@@ -208,6 +210,44 @@ class AgentPromptIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(any(event.get("type") == "compact" for event in events if isinstance(event, dict)))
         self.assertEqual(len(fake_llm.compact_calls), 1)
+
+    async def test_agent_persists_compacted_context_for_process_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            history = HistoryStore(root)
+            fake_llm = FakeLLM(summary="Restart-safe summary")
+            manager = PromptManager(PromptContext(
+                system_prompt="STATIC SYSTEM PROMPT",
+                user_context={},
+                system_context={},
+            ))
+            agent = AgentLoop(
+                fake_llm,
+                history_store=history,
+                prompt_manager=manager,
+                session=SessionState(
+                    session_id="compact-restart",
+                    cwd=root,
+                    project_root=root,
+                    model="test-model",
+                    auto_compact_enabled=True,
+                ),
+            )
+            agent.compactor.auto_compact_threshold = 100
+            agent.compactor.auto_compact_buffer = 0
+            agent.compactor.preserve_last_n = 1
+            initial_messages = [
+                {"role": "user", "content": "discard me " + ("x" * 600)},
+                {"role": "assistant", "content": "recent answer"},
+            ]
+
+            _ = [event async for event in agent.run("continue", initial_messages)]
+            history.dispose()
+
+            resumed = HistoryStore(root).get_messages_for_model("compact-restart")
+            serialized = str(resumed)
+            self.assertIn("Restart-safe summary", serialized)
+            self.assertIn("done", serialized)
+            self.assertNotIn("discard me", serialized)
 
     async def test_agent_does_not_full_compact_when_under_threshold(self):
         fake_llm = FakeLLM()

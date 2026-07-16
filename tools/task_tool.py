@@ -91,7 +91,12 @@ class TaskTool(Tool):
             from state.session import get_session
             session = get_session()
         from agents.runner import SubAgentRunner
-        runner = SubAgentRunner(llm_client=context.llm_client, session=session)
+        runner = SubAgentRunner(
+            llm_client=context.llm_client,
+            session=session,
+            tool_registry=context.tool_registry,
+            permission_policy=context.permission_policy,
+        )
 
         if input_data.run_in_background:
             task = await runner.run_background(

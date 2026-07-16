@@ -20,6 +20,12 @@ Use for: reading documentation, API responses, web content.""",
             input_schema=WebFetchInput,
         )
 
+    def is_concurrent_safe(self, parsed_input: WebFetchInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: WebFetchInput) -> bool:
+        return True
+
     async def call(self, input_data: WebFetchInput, context: ToolUseContext) -> ToolResult:
         url = input_data.url
         if url.startswith("http://"):

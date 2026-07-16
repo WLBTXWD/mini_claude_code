@@ -1,13 +1,18 @@
 import json
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from pydantic import BaseModel, Field
+
 from history.store import HistoryStore
 from state.session import SessionState
-from tools.base import ToolUseContext
+from tools.base import Tool, ToolResult, ToolUseContext
 from tools.orchestrator import ToolOrchestrator
+from tools.permissions import PermissionPolicy
+from tools.registry import ToolRegistry
 from tools.task_tool import TaskInput, TaskTool
 
 
@@ -103,6 +108,69 @@ class HistoryStoreCharacterizationTests(unittest.TestCase):
             self.assertFalse(Path(root, ".mini_claude_code", "parent-session.jsonl").exists())
             history.dispose()
 
+    def test_interleaved_sessions_keep_independent_parent_tails(self):
+        with tempfile.TemporaryDirectory() as root:
+            history = HistoryStore(root)
+            first_a = history.write_user_message("a1", "session-a")
+            first_b = history.write_user_message("b1", "session-b")
+            second_a = history.write_user_message("a2", "session-a")
+
+            self.assertEqual(second_a.parent_uuid, first_a.uuid)
+            self.assertIsNone(first_b.parent_uuid)
+            history.dispose()
+
+    def test_compact_boundary_survives_store_restart_and_prunes_old_chain(self):
+        with tempfile.TemporaryDirectory() as root:
+            history = HistoryStore(root)
+            history.write_user_message("old user context", "session-1")
+            history.write_compact_boundary(
+                [{"role": "user", "content": "compact summary"}],
+                "session-1",
+            )
+            history.write_assistant_blocks(
+                message_id="after-compact",
+                model="deepseek-v4-flash",
+                content_blocks=[{"type": "text", "text": "continued"}],
+                usage={},
+                stop_reason="end_turn",
+                session_id="session-1",
+            )
+            history.dispose()
+
+            resumed = HistoryStore(root)
+            self.assertEqual(
+                resumed.get_messages_for_model("session-1"),
+                [
+                    {"role": "user", "content": "compact summary"},
+                    {"role": "assistant", "content": "continued"},
+                ],
+            )
+            resumed.dispose()
+
+
+class ProbeInput(BaseModel):
+    label: str
+    delay: float = Field(default=0.0, ge=0.0)
+
+
+class ProbeTool(Tool):
+    def __init__(self, name: str, calls: list[str], *, safe: bool, read_only: bool):
+        super().__init__(name, f"{name} probe", ProbeInput)
+        self.calls = calls
+        self.safe = safe
+        self.read_only = read_only
+
+    def is_concurrent_safe(self, parsed_input: ProbeInput) -> bool:
+        return self.safe
+
+    def is_read_only(self, parsed_input: ProbeInput) -> bool:
+        return self.read_only
+
+    async def call(self, input_data: ProbeInput, context: ToolUseContext) -> ToolResult:
+        await asyncio.sleep(input_data.delay)
+        self.calls.append(input_data.label)
+        return ToolResult(output=input_data.label)
+
 
 class ToolOrchestratorCharacterizationTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_tool_returns_correlated_error_message(self):
@@ -143,6 +211,80 @@ class ToolOrchestratorCharacterizationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result.is_error)
         self.assertIs(factory.call_args.kwargs["session"], session)
+
+    async def test_concurrent_safe_tools_yield_in_completion_order(self):
+        calls: list[str] = []
+        registry = ToolRegistry([
+            ProbeTool("Slow", calls, safe=True, read_only=True),
+            ProbeTool("Fast", calls, safe=True, read_only=True),
+        ])
+        orchestrator = ToolOrchestrator(registry)
+
+        updates = [
+            update async for update in orchestrator.run_tools(
+                [
+                    {"id": "slow-id", "name": "Slow", "input": {"label": "slow", "delay": 0.03}},
+                    {"id": "fast-id", "name": "Fast", "input": {"label": "fast", "delay": 0.001}},
+                ],
+                ToolUseContext(session_id="test", cwd="."),
+            )
+        ]
+
+        self.assertEqual([u.message["tool_call_id"] for u in updates], ["fast-id", "slow-id"])
+        self.assertEqual(calls, ["fast", "slow"])
+
+    async def test_permission_denial_is_correlated_and_does_not_call_tool(self):
+        calls: list[str] = []
+        registry = ToolRegistry([
+            ProbeTool("WriteProbe", calls, safe=False, read_only=False),
+        ])
+        orchestrator = ToolOrchestrator(
+            registry,
+            PermissionPolicy(read_only=True),
+        )
+
+        updates = [
+            update async for update in orchestrator.run_tools(
+                [{"id": "write-id", "name": "WriteProbe", "input": {"label": "write"}}],
+                ToolUseContext(session_id="test", cwd="."),
+            )
+        ]
+
+        self.assertEqual(calls, [])
+        self.assertEqual(updates[0].message["tool_call_id"], "write-id")
+        self.assertIn("Read-only mode denied", updates[0].message["content"])
+
+    async def test_explicit_deny_overrides_allow_list(self):
+        calls: list[str] = []
+        registry = ToolRegistry([
+            ProbeTool("ReadProbe", calls, safe=True, read_only=True),
+        ])
+        orchestrator = ToolOrchestrator(
+            registry,
+            PermissionPolicy(
+                allow_tools={"ReadProbe"},
+                deny_tools={"ReadProbe"},
+            ),
+        )
+
+        updates = [
+            update async for update in orchestrator.run_tools(
+                [{"id": "read-id", "name": "ReadProbe", "input": {"label": "read"}}],
+                ToolUseContext(session_id="test", cwd="."),
+            )
+        ]
+
+        self.assertEqual(calls, [])
+        self.assertEqual(updates[0].message["tool_call_id"], "read-id")
+        self.assertIn("Permission denied", updates[0].message["content"])
+
+    async def test_registry_rejects_duplicate_names(self):
+        calls: list[str] = []
+        with self.assertRaisesRegex(ValueError, "duplicate tool name"):
+            ToolRegistry([
+                ProbeTool("Same", calls, safe=False, read_only=False),
+                ProbeTool("Same", calls, safe=False, read_only=False),
+            ])
 
 
 if __name__ == "__main__":

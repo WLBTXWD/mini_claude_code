@@ -15,7 +15,8 @@ from core.agent import AgentLoop, AgentResult
 from core.prompt_manager import PromptManager
 from history.store import HistoryStore
 from tools.base import ToolUseContext
-from tools.registry import get_all_tools
+from tools.permissions import PermissionPolicy
+from tools.registry import ToolRegistry, create_default_registry
 from .types import AgentDefinition, AgentTask
 
 
@@ -49,9 +50,13 @@ def get_running_tasks() -> list[AgentTask]:
     return [t for t in _agent_tasks.values() if t.status == "running"]
 
 
-def resolve_agent_tools(agent_def: AgentDefinition) -> list[str]:
+def resolve_agent_tools(
+    agent_def: AgentDefinition,
+    registry: ToolRegistry | None = None,
+) -> list[str]:
     """Resolve the effective tool list for an agent definition (对应 filterToolsForAgent)."""
-    all_tool_names = [t.name for t in get_all_tools()]
+    active_registry = registry or create_default_registry()
+    all_tool_names = [tool.name for tool in active_registry.tools]
 
     if agent_def.tools == ["*"]:
         # All tools except disallowed
@@ -66,9 +71,17 @@ def resolve_agent_tools(agent_def: AgentDefinition) -> list[str]:
 class SubAgentRunner:
     """Sub-agent 执行器 (对应 runAgent() in runAgent.ts)"""
 
-    def __init__(self, llm_client: Any, session: Any):
+    def __init__(
+        self,
+        llm_client: Any,
+        session: Any,
+        tool_registry: ToolRegistry | None = None,
+        permission_policy: PermissionPolicy | None = None,
+    ):
         self.llm = llm_client
         self.session = session
+        self.tool_registry = tool_registry or create_default_registry()
+        self.permission_policy = permission_policy or PermissionPolicy()
 
     async def run(
         self,
@@ -81,7 +94,7 @@ class SubAgentRunner:
 
         复用 AgentLoop.run()，注入 agent 特定参数。
         """
-        tool_filter = resolve_agent_tools(agent_def)
+        tool_filter = resolve_agent_tools(agent_def, self.tool_registry)
         system_prompt = agent_def.system_prompt
 
         # Generate subagent ID and create dedicated history store
@@ -103,6 +116,8 @@ class SubAgentRunner:
             history_store=subagent_history,
             prompt_manager=None,   # system_prompt_override 替代
             session=self.session,
+            tool_registry=self.tool_registry,
+            permission_policy=self.permission_policy,
         )
 
         # 隔离 read_file_state (对应 cloneFileStateCache)

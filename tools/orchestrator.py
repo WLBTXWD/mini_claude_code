@@ -1,69 +1,63 @@
-"""
-工具编排器 (对应 src/services/tools/toolOrchestration.ts)
+"""Tool scheduling with explicit registry and permission dependencies."""
+from __future__ import annotations
 
-负责工具执行的分区和调度：并发安全工具并行执行，非并发安全工具串行执行。
-"""
 import asyncio
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator
 
-from .base import Tool, ToolResult, ToolUseContext
-from .registry import find_tool_by_name
+from .base import ToolUseContext
+from .permissions import PermissionPolicy
+from .registry import ToolRegistry, create_default_registry
 
 
 @dataclass
 class MessageUpdate:
-    """消息更新"""
     message: dict[str, Any] | None = None
 
 
 class ToolOrchestrator:
-    """工具编排器"""
+    """Run consecutive safe tools concurrently and unsafe tools exclusively."""
 
-    def __init__(self, max_concurrency: int = 10):
+    def __init__(
+        self,
+        registry: ToolRegistry | None = None,
+        permission_policy: PermissionPolicy | None = None,
+        max_concurrency: int = 10,
+    ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
+        self.registry = registry or create_default_registry()
+        self.permission_policy = permission_policy or PermissionPolicy()
         self.max_concurrency = max_concurrency
 
     def partition_tool_calls(
         self,
         tool_use_blocks: list[dict[str, Any]],
     ) -> list[list[dict[str, Any]]]:
-        """
-        分区工具调用：并发安全工具归入同一批次，非并发安全工具独占批次
-        (对应 partitionToolCalls)
-        """
         batches: list[list[dict[str, Any]]] = []
-        current_batch: list[dict[str, Any]] = []
+        current_safe_batch: list[dict[str, Any]] = []
 
         for block in tool_use_blocks:
-            tool_name = block["name"]
-            tool = find_tool_by_name(tool_name)
-
-            if tool is None:
-                # 未知工具，单独批次
-                if current_batch:
-                    batches.append(current_batch)
-                    current_batch = []
-                batches.append([block])
-                continue
-
-            try:
-                input_model = tool.input_schema.model_validate(block["input"])
-                is_safe = tool.is_concurrent_safe(input_model)
-            except Exception:
-                is_safe = False
+            tool = self.registry.find(str(block.get("name", "")))
+            is_safe = False
+            if tool is not None:
+                try:
+                    parsed = tool.input_schema.model_validate(block.get("input", {}))
+                    is_safe = tool.is_concurrent_safe(parsed)
+                except Exception:
+                    is_safe = False
 
             if is_safe:
-                current_batch.append(block)
-            else:
-                # 非并发安全：关闭当前批次，创建独占批次
-                if current_batch:
-                    batches.append(current_batch)
-                    current_batch = []
-                batches.append([block])
+                current_safe_batch.append(block)
+                continue
 
-        if current_batch:
-            batches.append(current_batch)
+            if current_safe_batch:
+                batches.append(current_safe_batch)
+                current_safe_batch = []
+            batches.append([block])
 
+        if current_safe_batch:
+            batches.append(current_safe_batch)
         return batches
 
     async def run_tools(
@@ -71,54 +65,48 @@ class ToolOrchestrator:
         tool_use_blocks: list[dict[str, Any]],
         context: ToolUseContext,
     ) -> AsyncGenerator[MessageUpdate, None]:
-        """
-        执行工具调用 (对应 runTools)
-        分区后并发/串行执行
-        """
-        batches = self.partition_tool_calls(tool_use_blocks)
-
-        for batch in batches:
+        for batch in self.partition_tool_calls(tool_use_blocks):
             if len(batch) == 1:
-                # 串行执行独占批次
-                async for update in self._run_tool_serially(batch[0], context):
-                    yield update
-            else:
-                # 并行执行并发批次
-                semaphore = asyncio.Semaphore(self.max_concurrency)
+                yield await self._run_tool(batch[0], context)
+                continue
 
-                async def run_one(block: dict[str, Any]):
-                    async with semaphore:
-                        results = []
-                        async for update in self._run_tool_serially(block, context):
-                            results.append(update)
-                        return results
+            semaphore = asyncio.Semaphore(self.max_concurrency)
 
-                tasks = [run_one(block) for block in batch]
-                all_results = await asyncio.gather(*tasks)
-                for results in all_results:
-                    for update in results:
-                        yield update
+            async def run_limited(block: dict[str, Any]) -> MessageUpdate:
+                async with semaphore:
+                    return await self._run_tool(block, context)
 
-    async def _run_tool_serially(
+            tasks = [asyncio.create_task(run_limited(block)) for block in batch]
+            try:
+                for completed in asyncio.as_completed(tasks):
+                    yield await completed
+            finally:
+                pending = [task for task in tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run_tool(
         self,
         block: dict[str, Any],
         context: ToolUseContext,
-    ) -> AsyncGenerator[MessageUpdate, None]:
-        """执行单个工具调用"""
-        tool_name = block["name"]
-        tool_use_id = block["id"]
-        raw_input = block["input"]
+    ) -> MessageUpdate:
+        tool_name = str(block.get("name", ""))
+        tool_use_id = str(block.get("id", ""))
+        raw_input = block.get("input", {})
 
-        tool = find_tool_by_name(tool_name)
+        tool = self.registry.find(tool_name)
         if tool is None:
-            yield MessageUpdate(message={
+            return MessageUpdate(message={
                 "role": "tool",
                 "tool_call_id": tool_use_id,
                 "content": f"Tool not found: {tool_name}",
             })
-            return
 
-        result = await tool.execute(raw_input, context)
-        yield MessageUpdate(
+        if not isinstance(raw_input, dict):
+            raw_input = {}
+        result = await tool.execute(raw_input, context, self.permission_policy)
+        return MessageUpdate(
             message=tool.map_tool_result_to_block(result, tool_use_id),
         )

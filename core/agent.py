@@ -15,8 +15,10 @@ import uuid as uuid_mod
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Literal, Optional
 
-from tools.orchestrator import ToolOrchestrator, MessageUpdate
-from tools.registry import get_all_tools
+from tools.orchestrator import ToolOrchestrator
+from tools.base import ToolUseContext
+from tools.permissions import PermissionPolicy
+from tools.registry import ToolRegistry, create_default_registry
 from .compact import ContextCompactor
 from .query_config import QueryConfig
 from .prompt_manager import PromptManager
@@ -48,6 +50,15 @@ class AgentState:
     tool_call_count: int = 0
 
 
+@dataclass
+class ModelTurn:
+    """Normalized result accumulated from one model stream."""
+    content: str = ""
+    thinking: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    final_event: dict[str, Any] | None = None
+
+
 class AgentLoop:
     """
     Agent 主循环 (对应 query() 函数)
@@ -65,9 +76,12 @@ class AgentLoop:
         history_store: HistoryStore | None = None,
         prompt_manager: PromptManager | None = None,
         session: SessionState | None = None,
+        tool_registry: ToolRegistry | None = None,
+        permission_policy: PermissionPolicy | None = None,
     ):
         self.llm = llm_client
-        self.orchestrator = ToolOrchestrator()
+        self.tool_registry = tool_registry or create_default_registry()
+        self.permission_policy = permission_policy or PermissionPolicy()
         # Explicit injection is the normal runtime path. The global fallback keeps
         # standalone AgentLoop usage compatible while callers migrate.
         self.session = session or get_session()
@@ -118,6 +132,12 @@ class AgentLoop:
             max_turns=max_turns,
             auto_compact_enabled=self.session.auto_compact_enabled and not is_subagent,
         )
+        active_registry = self.tool_registry.select(tool_filter)
+        orchestrator = ToolOrchestrator(
+            active_registry,
+            self.permission_policy,
+        )
+        tool_schemas = active_registry.schemas()
 
         # 初始状态
         if initial_messages:
@@ -148,20 +168,11 @@ class AgentLoop:
                             session_id=config.session_id,
                         )
 
-            tools = get_all_tools(tool_filter)
-            tool_schemas = [t.to_openai_schema() for t in tools]
-
-            # Helper: build model-ready messages (skip user-context prepend for sub-agents)
-            def _messages_for_model() -> list[dict[str, Any]]:
-                if is_subagent:
-                    return state.messages
-                return self.prompt_manager.prepend_user_context(state.messages)
-
             # ================================================
             # 1. 预处理：microcompact + 自动压缩检查
             # ================================================
             if config.auto_compact_enabled:
-                messages_for_model = _messages_for_model()
+                messages_for_model = self._prepare_model_messages(state, is_subagent)
                 before_micro_tokens = self.compactor.estimate_request_tokens(
                     messages_for_model,
                     system_prompt,
@@ -170,7 +181,7 @@ class AgentLoop:
                 microcompacted, cleared_tools = self.compactor.microcompact_tool_results(state.messages)
                 if cleared_tools:
                     state.messages = microcompacted
-                    messages_for_model = _messages_for_model()
+                    messages_for_model = self._prepare_model_messages(state, is_subagent)
                     after_micro_tokens = self.compactor.estimate_request_tokens(
                         messages_for_model,
                         system_prompt,
@@ -186,7 +197,7 @@ class AgentLoop:
                         "cleared_tool_results": cleared_tools,
                     }
 
-                messages_for_model = _messages_for_model()
+                messages_for_model = self._prepare_model_messages(state, is_subagent)
                 if self.compactor.should_auto_compact_request(
                     messages_for_model,
                     system_prompt,
@@ -216,7 +227,17 @@ class AgentLoop:
                     )
                     if compact_result:
                         state.messages, result = compact_result
-                        post_messages_for_model = _messages_for_model()
+                        if self.history:
+                            self.history.write_compact_boundary(
+                                messages=state.messages,
+                                session_id=config.session_id,
+                                metadata={
+                                    "pre_message_count": result.pre_compact_message_count,
+                                    "post_message_count": result.post_compact_message_count,
+                                },
+                            )
+                            self.history.flush(config.session_id)
+                        post_messages_for_model = self._prepare_model_messages(state, is_subagent)
                         result.pre_compact_token_count = pre_tokens
                         result.post_compact_token_count = self.compactor.estimate_request_tokens(
                             post_messages_for_model,
@@ -249,7 +270,7 @@ class AgentLoop:
                         }
 
                 # Blocking limit & warning check (after compact attempt)
-                messages_for_model = _messages_for_model()
+                messages_for_model = self._prepare_model_messages(state, is_subagent)
                 post_compact_tokens = self.compactor.estimate_request_tokens(
                     messages_for_model,
                     system_prompt,
@@ -277,7 +298,7 @@ class AgentLoop:
             # ================================================
             # 2. 调用模型 (流式)
             # ================================================
-            messages_for_model = _messages_for_model()
+            messages_for_model = self._prepare_model_messages(state, is_subagent)
             if self.history and not is_subagent and not self._wrote_context:
                 self.history.write_system_prompt(
                     system_prompt,
@@ -293,28 +314,18 @@ class AgentLoop:
                     )
                 self._wrote_context = True
 
-            stream_content = ""
-            stream_thinking = ""
-            tool_call_blocks: list[dict[str, Any]] = []
-            final_event = None
-
-            async for event in self.llm.chat_completion_stream(
-                messages=messages_for_model,
-                system_prompt=system_prompt,
-                tools=tool_schemas,
-                max_tokens=config.max_output_tokens,
+            model_turn = ModelTurn()
+            async for stream_event in self._consume_model_stream(
+                model_turn,
+                messages_for_model,
+                system_prompt,
+                tool_schemas,
+                config.max_output_tokens,
             ):
-                if event["type"] == "thinking_delta":
-                    stream_thinking += event["text"]
-                    yield {"type": "thinking", "content": event["text"]}
-                elif event["type"] == "text_delta":
-                    # 流式输出给用户
-                    yield {"type": "text", "content": event["text"]}
-                elif event["type"] == "final":
-                    final_event = event
-                    stream_content = event["content"]
-                    stream_thinking = event.get("thinking", stream_thinking)
-                    tool_call_blocks = event["tool_calls"]
+                yield stream_event
+
+            final_event = model_turn.final_event
+            tool_call_blocks = model_turn.tool_calls
 
             if final_event is None:
                 if self.history:
@@ -337,94 +348,43 @@ class AgentLoop:
             if input_tokens > 0 and model_msg_count > 0:
                 self.compactor.set_token_anchor(input_tokens, model_msg_count)
 
-            # 构建 content blocks 用于历史记录 (匹配 PRD 格式)
-            content_blocks: list[dict[str, Any]] = []
-            if stream_thinking:
-                content_blocks.append({
-                    "type": "thinking",
-                    "thinking": stream_thinking,
-                    "signature": str(uuid_mod.uuid4()),
-                })
-            if stream_content:
-                content_blocks.append({
-                    "type": "text",
-                    "text": stream_content,
-                })
-            for tc in tool_call_blocks:
-                content_blocks.append({
-                    "type": "tool_use",
-                    "id": tc["id"],
-                    "name": tc["name"],
-                    "input": tc["input"],
-                })
+            content_blocks = self._build_content_blocks(model_turn)
 
             # 记录 assistant blocks 到历史
-            assistant_entries: list[Any] = []
-            if self.history and content_blocks:
-                message_id = str(uuid_mod.uuid4())
-                assistant_entries = self.history.write_assistant_blocks(
-                    message_id=message_id,
-                    model=final_event.get("model", config.model),
-                    content_blocks=content_blocks,
-                    usage=usage,
-                    stop_reason=final_event.get("stop_reason", "end_turn") or "end_turn",
-                    session_id=config.session_id,
-                )
+            assistant_entries = self._persist_assistant(
+                content_blocks,
+                final_event,
+                config,
+                usage,
+            )
 
             # 添加到消息历史
-            assistant_content = stream_content
+            assistant_content = model_turn.content
             if tool_call_blocks:
-                # 将 tool_calls 打包到 assistant message
-                state.messages.append({
-                    "role": "assistant",
-                    "content": assistant_content or None,
-                    "tool_calls": [
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": json.dumps(tc["input"]),
-                            },
-                        }
-                        for tc in tool_call_blocks
-                    ],
-                })
+                state.messages.append(self._build_assistant_message(model_turn))
 
                 # ================================================
                 # 3. 执行工具
                 # ================================================
-                yield {"type": "tool_execution_start", "count": len(tool_call_blocks), "tool_calls": tool_call_blocks}
-
-                from tools.base import ToolUseContext
                 context = ToolUseContext(
                     session_id=config.session_id,
                     cwd=self.session.cwd,
                     read_file_state=self.read_file_state,
                     llm_client=self.llm,
                     session=self.session,
+                    tool_registry=active_registry,
+                    permission_policy=self.permission_policy,
                 )
 
-                async for update in self.orchestrator.run_tools(
-                    tool_call_blocks, context
+                async for tool_event in self._execute_tool_calls(
+                    orchestrator,
+                    tool_call_blocks,
+                    context,
+                    state,
+                    assistant_entries,
+                    config.session_id,
                 ):
-                    if update.message:
-                        state.messages.append(update.message)
-                        yield {"type": "tool_result", "message": update.message}
-
-                        # 记录工具结果到历史
-                        if self.history:
-                            tool_use_id = update.message.get("tool_call_id", "")
-                            # 链接到对应的 assistant tool_use entry
-                            source_uuid = ""
-                            if assistant_entries:
-                                source_uuid = assistant_entries[-1].uuid
-                            self.history.write_tool_result(
-                                tool_use_id=tool_use_id,
-                                result_content=str(update.message.get("content", "")),
-                                assistant_uuid=source_uuid,
-                                session_id=config.session_id,
-                            )
+                    yield tool_event
 
                 state.turn_count += 1
                 state.tool_call_count += len(tool_call_blocks)
@@ -466,6 +426,130 @@ class AgentLoop:
                     total_output=assistant_content,
                 )
                 return
+
+    def _prepare_model_messages(
+        self,
+        state: AgentState,
+        is_subagent: bool,
+    ) -> list[dict[str, Any]]:
+        messages = (
+            state.messages
+            if is_subagent
+            else self.prompt_manager.prepend_user_context(state.messages)
+        )
+        allowed_keys = {"role", "content", "name", "tool_calls", "tool_call_id"}
+        return [
+            {key: value for key, value in message.items() if key in allowed_keys}
+            for message in messages
+        ]
+
+    async def _consume_model_stream(
+        self,
+        turn: ModelTurn,
+        messages: list[dict[str, Any]],
+        system_prompt: str,
+        tool_schemas: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        async for event in self.llm.chat_completion_stream(
+            messages=messages,
+            system_prompt=system_prompt,
+            tools=tool_schemas,
+            max_tokens=max_tokens,
+        ):
+            event_type = event.get("type")
+            if event_type == "thinking_delta":
+                turn.thinking += str(event.get("text", ""))
+                yield {"type": "thinking", "content": event.get("text", "")}
+            elif event_type == "text_delta":
+                yield {"type": "text", "content": event.get("text", "")}
+            elif event_type == "final":
+                turn.final_event = event
+                turn.content = str(event.get("content", ""))
+                turn.thinking = str(event.get("thinking", turn.thinking))
+                calls = event.get("tool_calls", [])
+                turn.tool_calls = calls if isinstance(calls, list) else []
+
+    def _build_content_blocks(self, turn: ModelTurn) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        if turn.thinking:
+            blocks.append({
+                "type": "thinking",
+                "thinking": turn.thinking,
+                "signature": str(uuid_mod.uuid4()),
+            })
+        if turn.content:
+            blocks.append({"type": "text", "text": turn.content})
+        blocks.extend({
+            "type": "tool_use",
+            "id": call["id"],
+            "name": call["name"],
+            "input": call["input"],
+        } for call in turn.tool_calls)
+        return blocks
+
+    def _build_assistant_message(self, turn: ModelTurn) -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": turn.content or None,
+            "tool_calls": [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": json.dumps(call["input"]),
+                    },
+                }
+                for call in turn.tool_calls
+            ],
+        }
+
+    def _persist_assistant(
+        self,
+        content_blocks: list[dict[str, Any]],
+        final_event: dict[str, Any],
+        config: QueryConfig,
+        usage: dict[str, Any],
+    ) -> list[Any]:
+        if not self.history or not content_blocks:
+            return []
+        return self.history.write_assistant_blocks(
+            message_id=str(uuid_mod.uuid4()),
+            model=final_event.get("model", config.model),
+            content_blocks=content_blocks,
+            usage=usage,
+            stop_reason=final_event.get("stop_reason", "end_turn") or "end_turn",
+            session_id=config.session_id,
+        )
+
+    async def _execute_tool_calls(
+        self,
+        orchestrator: ToolOrchestrator,
+        tool_calls: list[dict[str, Any]],
+        context: ToolUseContext,
+        state: AgentState,
+        assistant_entries: list[Any],
+        session_id: str,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        yield {
+            "type": "tool_execution_start",
+            "count": len(tool_calls),
+            "tool_calls": tool_calls,
+        }
+        source_uuid = assistant_entries[-1].uuid if assistant_entries else ""
+        async for update in orchestrator.run_tools(tool_calls, context):
+            if not update.message:
+                continue
+            state.messages.append(update.message)
+            if self.history:
+                self.history.write_tool_result(
+                    tool_use_id=update.message.get("tool_call_id", ""),
+                    result_content=str(update.message.get("content", "")),
+                    assistant_uuid=source_uuid,
+                    session_id=session_id,
+                )
+            yield {"type": "tool_result", "message": update.message}
 
     def _get_prepended_context_messages(
         self,

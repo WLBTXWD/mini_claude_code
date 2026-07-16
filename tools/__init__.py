@@ -1,5 +1,6 @@
 from .base import Tool, ToolResult, ToolUseContext
-from .registry import get_all_tools, find_tool_by_name
+from .registry import ToolRegistry, create_default_registry
+from .permissions import PermissionDecision, PermissionPolicy
 from .orchestrator import ToolOrchestrator, MessageUpdate
 from .bash_tool import BashTool, BashInput
 from .file_tools import (
@@ -15,8 +16,10 @@ __all__ = [
     "Tool",
     "ToolResult",
     "ToolUseContext",
-    "get_all_tools",
-    "find_tool_by_name",
+    "ToolRegistry",
+    "create_default_registry",
+    "PermissionDecision",
+    "PermissionPolicy",
     "ToolOrchestrator",
     "MessageUpdate",
     "BashTool", "BashInput",

@@ -90,6 +90,12 @@ class TaskListTool(Tool):
             input_schema=TaskListInput,
         )
 
+    def is_concurrent_safe(self, parsed_input: TaskListInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: TaskListInput) -> bool:
+        return True
+
     async def call(self, input_data: TaskListInput, context: ToolUseContext) -> ToolResult:
         lines = ["## Structured Tasks"]
         if not _structured_tasks:
@@ -168,6 +174,12 @@ class TaskGetTool(Tool):
             input_schema=TaskGetInput,
         )
 
+    def is_concurrent_safe(self, parsed_input: TaskGetInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: TaskGetInput) -> bool:
+        return True
+
     async def call(self, input_data: TaskGetInput, context: ToolUseContext) -> ToolResult:
         # Check structured tasks first
         task = _structured_tasks.get(input_data.taskId)
@@ -225,6 +237,12 @@ class TaskOutputTool(Tool):
             ),
             input_schema=TaskOutputInput,
         )
+
+    def is_concurrent_safe(self, parsed_input: TaskOutputInput) -> bool:
+        return True
+
+    def is_read_only(self, parsed_input: TaskOutputInput) -> bool:
+        return True
 
     async def call(self, input_data: TaskOutputInput, context: ToolUseContext) -> ToolResult:
         import asyncio
