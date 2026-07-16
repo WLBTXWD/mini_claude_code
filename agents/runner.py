@@ -102,6 +102,7 @@ class SubAgentRunner:
             llm_client=self.llm,
             history_store=subagent_history,
             prompt_manager=None,   # system_prompt_override 替代
+            session=self.session,
         )
 
         # 隔离 read_file_state (对应 cloneFileStateCache)

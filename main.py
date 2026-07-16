@@ -1,34 +1,33 @@
-"""
-CLI 入口 (对应 src/main.tsx + entrypoints/cli.tsx)
+"""Mini Claude Code CLI entry point."""
+from __future__ import annotations
 
-解析参数，初始化会话，启动 REPL。
-"""
-import argparse
 import asyncio
+import sys
 
-from cli.config import load_config
+from cli.config import ConfigError, load_app_config
 from cli.repl import repl_loop
-from cli.sessions import list_sessions_cmd, do_resume
-from state.session import get_session
-from history.store import get_history_store
+from core.runtime import AppRuntime
 
 
-def main():
-    """主入口"""
-    load_config()
-
-    # 初始化 session, historyStore
-    session = get_session()
-    history = get_history_store(session.project_root or session.cwd)
-
+async def _run_app() -> None:
+    config = load_app_config()
+    runtime = AppRuntime.create(config)
     try:
-        asyncio.run(repl_loop())
+        await repl_loop(runtime)
+    finally:
+        await runtime.aclose()
+
+
+def main() -> int:
+    try:
+        asyncio.run(_run_app())
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\nInterrupted. Goodbye!")
-    finally:
-        # 确保所有缓冲写入磁盘
-        history.dispose()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

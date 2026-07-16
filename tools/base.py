@@ -27,6 +27,7 @@ class ToolUseContext:
     abort_signal: bool = False
     set_abort: Optional[Callable] = None
     llm_client: Any = None  # LLM client for tools that need to make API calls (e.g., Task)
+    session: Any = None  # Explicit active session for session-aware tools.
 
     def abort(self):
         self.abort_signal = True

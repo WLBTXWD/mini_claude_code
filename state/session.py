@@ -19,12 +19,12 @@ class SessionState:
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_turns: int = 0
-    model: str = "claude-sonnet-4-6"
+    model: str = "deepseek-v4-pro"
     max_turns: int = 100
     auto_compact_enabled: bool = True
     compact_consecutive_failures: int = 0
     api_key: str = ""
-    base_url: str = "https://api.anthropic.com/v1"
+    base_url: str = "https://api.deepseek.com"
 
     # Plan Mode 状态
     permission_mode: str = "default"  # "default" | "plan"

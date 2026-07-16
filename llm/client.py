@@ -17,8 +17,8 @@ class LLMClient:
     def __init__(
         self,
         api_key: str,
-        base_url: str = "https://api.anthropic.com/v1",
-        model: str = "claude-sonnet-4-6",
+        base_url: str = "https://api.deepseek.com",
+        model: str = "deepseek-v4-pro",
         verify_ssl: bool = True,
     ):
         # 判断是否是 Anthropic API (需要特殊处理)
@@ -34,7 +34,8 @@ class LLMClient:
             # 抑制不安全请求警告
             warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
-        http_client = httpx.AsyncClient(**http_client_kwargs)
+        self._http_client = httpx.AsyncClient(**http_client_kwargs)
+        self._closed = False
 
         headers: dict[str, str] = {}
         if self.provider == "anthropic":
@@ -44,9 +45,17 @@ class LLMClient:
             api_key=api_key,
             base_url=base_url,
             default_headers=headers,
-            http_client=http_client,
+            http_client=self._http_client,
         )
         self.model = model
+
+    async def aclose(self) -> None:
+        """Close network resources exactly once."""
+
+        if self._closed:
+            return
+        self._closed = True
+        await self.client.close()
 
     async def chat_completion(
         self,

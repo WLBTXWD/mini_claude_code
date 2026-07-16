@@ -10,7 +10,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from agents.definitions import BUILTIN_AGENTS
-from state.session import get_session
 from .base import Tool, ToolResult, ToolUseContext
 
 
@@ -86,7 +85,11 @@ class TaskTool(Tool):
                 is_error=True,
             )
 
-        session = get_session()
+        session = context.session
+        if session is None:
+            # Compatibility for direct tool calls outside AppRuntime.
+            from state.session import get_session
+            session = get_session()
         from agents.runner import SubAgentRunner
         runner = SubAgentRunner(llm_client=context.llm_client, session=session)
 

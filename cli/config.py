@@ -1,49 +1,168 @@
-"""Configuration loading — env vars and project root discovery.
+"""Typed application configuration for Mini Claude Code."""
+from __future__ import annotations
 
-Extracted from main.py: load_config + find_project_root.
-"""
 import os
-import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
 
-from state.session import get_session
+import yaml
 
 
-def load_config():
-    """加载配置（从环境变量）"""
-    session = get_session()
+SUPPORTED_MODELS = ("deepseek-v4-flash", "deepseek-v4-pro")
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_MODEL = "deepseek-v4-pro"
+CONFIG_DIRECTORY = ".mini_claude_code"
+CONFIG_FILENAME = "config.yaml"
 
-    session.api_key = os.environ.get(
-        "DEEPSEEK_API_KEY",
-        os.environ.get("DEEPSEEK_API_KEY", ""),
-    )
-    if not session.api_key:
-        print("Error: Set ANTHROPIC_API_KEY or OPENAI_API_KEY environment variable")
-        sys.exit(1)
 
-    session.base_url = os.environ.get(
+class ConfigError(ValueError):
+    """Raised when configuration cannot be loaded safely."""
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Validated, query-stable application settings."""
+
+    provider: str
+    api_key: str
+    base_url: str
+    model: str
+    max_turns: int
+    verify_ssl: bool
+    auto_compact_enabled: bool
+    cwd: str
+    project_root: str
+    config_path: str | None = None
+
+
+_ALLOWED_FILE_KEYS = {
+    "provider",
+    "base_url",
+    "model",
+    "max_turns",
+    "verify_ssl",
+    "auto_compact_enabled",
+}
+
+
+def load_app_config(
+    cwd: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> AppConfig:
+    """Load config using defaults < project YAML < environment precedence."""
+
+    current_dir = os.path.abspath(cwd or os.getcwd())
+    project_root = find_project_root(current_dir)
+    env = os.environ if environ is None else environ
+    config_path = Path(project_root, CONFIG_DIRECTORY, CONFIG_FILENAME)
+    file_values = _load_yaml_config(config_path)
+
+    api_key = env.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise ConfigError("DEEPSEEK_API_KEY must be set in the environment")
+
+    provider = str(file_values.get("provider", "deepseek")).strip().lower()
+    if provider != "deepseek":
+        raise ConfigError("provider must be 'deepseek' in the current version")
+
+    base_url = env.get(
         "DEEPSEEK_BASE_URL",
-        os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-    )
-    session.model = os.environ.get(
-        "DEEPSEEK_MODEL",
-        os.environ.get("DEEPSEEK_MODEL", "deepseek-v4-pro"),
-    )
-    session.cwd = os.getcwd()
-    session.project_root = find_project_root(session.cwd)
+        str(file_values.get("base_url", DEFAULT_BASE_URL)),
+    ).strip()
+    if not base_url:
+        raise ConfigError("base_url cannot be empty")
 
-    # 可选的 max_turns 控制
-    max_turns = os.environ.get("MAX_TURNS", "10")
-    if max_turns.isdigit():
-        session.max_turns = int(max_turns)
+    model = env.get(
+        "DEEPSEEK_MODEL",
+        str(file_values.get("model", DEFAULT_MODEL)),
+    ).strip()
+    _validate_model(model)
+
+    max_turns = _positive_int(
+        env.get("MAX_TURNS", file_values.get("max_turns", 100)),
+        "max_turns",
+    )
+    verify_ssl = _boolean(
+        env.get(
+            "MINI_CLAUDE_CODE_VERIFY_SSL",
+            file_values.get("verify_ssl", True),
+        ),
+        "verify_ssl",
+    )
+    auto_compact = _boolean(
+        file_values.get("auto_compact_enabled", True),
+        "auto_compact_enabled",
+    )
+
+    return AppConfig(
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        max_turns=max_turns,
+        verify_ssl=verify_ssl,
+        auto_compact_enabled=auto_compact,
+        cwd=current_dir,
+        project_root=project_root,
+        config_path=str(config_path) if config_path.is_file() else None,
+    )
 
 
 def find_project_root(start_path: str) -> str:
-    """查找项目根目录（包含 .git 或 .mini_claude_code 的目录）"""
-    current = os.path.abspath(start_path)
-    while current != os.path.dirname(current):
-        if os.path.exists(os.path.join(current, ".git")):
-            return current
-        if os.path.exists(os.path.join(current, ".mini_claude_code")):
-            return current
-        current = os.path.dirname(current)
-    return start_path
+    """Walk upward to the nearest Git or Mini Claude Code project root."""
+
+    current = Path(start_path).resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists() or (candidate / CONFIG_DIRECTORY).exists():
+            return str(candidate)
+    return str(current)
+
+
+def _load_yaml_config(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"{path} must contain a YAML mapping")
+    if "api_key" in loaded:
+        raise ConfigError("api_key is not allowed in config.yaml; use DEEPSEEK_API_KEY")
+    unknown = sorted(set(loaded) - _ALLOWED_FILE_KEYS)
+    if unknown:
+        raise ConfigError(f"unknown config key(s): {', '.join(unknown)}")
+    return loaded
+
+
+def _validate_model(model: str) -> None:
+    if model not in SUPPORTED_MODELS:
+        supported = ", ".join(SUPPORTED_MODELS)
+        raise ConfigError(f"unsupported model '{model}'; choose one of: {supported}")
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ConfigError(f"{name} must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a positive integer") from exc
+    if parsed <= 0:
+        raise ConfigError(f"{name} must be a positive integer")
+    return parsed
+
+
+def _boolean(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    raise ConfigError(f"{name} must be a boolean")

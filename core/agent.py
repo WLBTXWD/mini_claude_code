@@ -20,7 +20,7 @@ from tools.registry import get_all_tools
 from .compact import ContextCompactor
 from .query_config import QueryConfig
 from .prompt_manager import PromptManager
-from state.session import get_session
+from state.session import SessionState, get_session
 from history.store import HistoryStore
 
 
@@ -64,10 +64,13 @@ class AgentLoop:
         llm_client: Any,
         history_store: HistoryStore | None = None,
         prompt_manager: PromptManager | None = None,
+        session: SessionState | None = None,
     ):
         self.llm = llm_client
         self.orchestrator = ToolOrchestrator()
-        self.session = get_session()
+        # Explicit injection is the normal runtime path. The global fallback keeps
+        # standalone AgentLoop usage compatible while callers migrate.
+        self.session = session or get_session()
         self._compact_failures = [self.session.compact_consecutive_failures]
         self.compactor = ContextCompactor(
             model=self.session.model,
@@ -399,6 +402,7 @@ class AgentLoop:
                     cwd=self.session.cwd,
                     read_file_state=self.read_file_state,
                     llm_client=self.llm,
+                    session=self.session,
                 )
 
                 async for update in self.orchestrator.run_tools(
